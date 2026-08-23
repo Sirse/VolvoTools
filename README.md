@@ -1,74 +1,286 @@
 # VolvoTools
 
-Tools for flashing and logging ME7 and ME9 memory with J2534 devices.
-Initially written by dream3R from http://nefariousmotorsports.com/forum
-for Hilton's Tuning Studio. 
-HTS was decompiled and rewritten in C++.
-Later was added support of generic J2534 devices not only DiCE
-and support of UDS protocol.
+Набор утилит для диагностики и прошивки блоков **Volvo P3** (UDS / ISO 15765-2) через
+J2534-адаптеры. Форк [prometey1982/VolvoTools](https://github.com/prometey1982/VolvoTools),
+сокращённый до платформы P3: всё, что связано с D2/KWP/TP20/ME7 и платформами P1/P2,
+удалено принципиально.
 
-Now supports
-- ME7 flashing and logging for P80 and P2
-- ME9 flashing and logging for P1
-- ME9 and other UDS protocols flashing and logging
-- Denso ECM flashing and logging for Volvo P3 platform.
+| Утилита | Назначение |
+|---|---|
+| **VolvoFlasher** | прошивка и чтение флеш-памяти, подбор SecurityAccess PIN, низкоуровневые UDS-команды |
+| **VolvoDiag** | диагностика UDS/OBD-II, сырой CAN, сценарии, реконструкция |
+| **VolvoLogger** | потоковое логирование параметров по динамическим DID |
 
-Big thanks to rkam for the information and shared data.
-Big thanks to jazdw for TP20 protocol explanation.
-Big thanks to maZer.GTi for motivation.
+## Сборка
 
-## Сборка проекта
-### Требуемые приложения
-Для работы с системой контроля версий нужно установить `git`. 
-Также необходимо установить менеджер пакетов Conan и сборочную систему CMake.
-В качестве IDE и компилятора можно поставить Visual Studio 2022 Community Edition.
+Требуется: git, Conan 2.x, CMake 3.16+, Python 3 (генерация встроенной конфигурации),
+Visual Studio 2022 (toolset v143).
 
-### Процесс сборки
-После установки `conan` нужно определить профили. Сделать это можно с помощью команды
-`conan profile detect`
+```
+git clone https://github.com/Sirse/VolvoTools.git
+cd VolvoTools
+git submodule update --init
+conan profile detect          # один раз
+conan install . --build=missing
+cmake --preset conan-default
+cmake --build build --config Release
+```
 
-Выполнить клонирование проекта через git clone
-`git clone git@github.com:prometey1982/VolvoTools`
+Готовые бинарники лежат в `build/<проект>/Release/`. Тесты собираются туда же
+(`build/tests/Release/VolvoToolsTests.exe`) и прогоняются CI на каждой сборке;
+локально их можно запустить через `ctest --test-dir build -C Release`.
 
-Перейти в папку с проектом
-`cd VolvoTools`
+---
 
-В папке выполнить комманду загрузки подмодулей
-`git submodule update --init`
+## Общие соглашения
 
-Далее выполнить
+Общие ключи подключения у всех утилит:
 
-`conan install . --build=missing`
+| Ключ | Значение |
+|---|---|
+| `-d, --device` | имя (подстрока) J2534-адаптера; без него адаптер выбирается автоматически, если он один |
+| `-f, --platform` | платформа: `p3`, `p3_y413`, `p3_y283_iam`, `p3_y283_icm`, `p3_p313_iam`, `p3_p313_icm`, `p3_y555_iam`, `p3_y555_icm`, `p3_y312h_iam`, `p3_y312h_icm` |
+| `-e, --ecu` | ECU id, hex-байт (по умолчанию `0x10` — ECM) |
+| `-b, --baudrate` | переопределение скорости шины; **без ключа** каждая шина открывается на своей конфигурационной скорости |
+| `--debug` | подробный лог (пишется в `<утилита>.log`) |
 
-`cmake --preset conan-default`
+Важно: разрядность бинарника должна совпадать с разрядностью драйвера адаптера
+(x64-сборка не увидит 32-битный DLL и наоборот).
 
-После выполнения этих шагов, если все прошло успешно, будет создана папка `build` в которой будет создан файл `VolvoTools.sln` и сгенерирована вся необходимая информация для сборки. 
+---
 
-Далее, собрать проект можно с помощью следующей команды
+## VolvoFlasher
 
-`cmake --build build --config Release`
+### `flash` — прошивка образа VBF
 
-Также можно открыть файл `VolvoTools.sln` и собрать с помощью Visual Studio.
+```
+VolvoFlasher flash -f p3 -e 0x10 -i firmware.vbf -s sbl.vbf --program-mode bench
+```
 
-Одна сборка создаёт сразу все инструменты: `VolvoFlasher.exe`, `VolvoDiag.exe` и
-`VolvoLogger.exe` (искать в подпапках `build`). Отдельно собирать их не нужно.
+* `-i` — образ прошивки (VBF), `-s` — SBL (RAM-загрузчик) в VBF.
+* `--program-mode vehicle|bench` — `vehicle` предварительно переводит автомобиль
+  в функциональный programming mode через CEM; `bench` (по умолчанию) рассылает
+  programming-session прелюдию.
+* `--attach-running-sbl` — прошить через уже резидентный RAM-SBL (без загрузки/старта).
+* `--skip-fall-asleep` — пропустить broadcast-прелюдию (модуль уже поднят).
 
-## Инструменты
+**Прерывание.** До начала стирания Ctrl+C корректно останавливает процесс с полным
+teardown. После первой erase-операции прошивка **неотменяема** и доводится до конца:
+остановка посреди записи оставляет блок без валидного приложения. Повторный запуск
+`flash` восстанавливает блок — питание не отключать.
 
-- `VolvoFlasher` — прошивка/чтение и низкоуровневые UDS-команды. Сырые UDS-запросы
-  шлёт подкоманда `uds-raw` (пишется через дефис, не `uds raw`), например:
-  `VolvoFlasher uds-raw -f P3 -e 0x10 --wake --session ext --data "22 F1 90"`.
-- `VolvoDiag` — диагностика UDS/OBD и работа с сырым CAN.
-- `VolvoLogger` — логирование параметров.
+### `read` — чтение памяти
 
-## Особенности работы с устройствами J2534
+```
+VolvoFlasher read -f p3 -e 0x10 -s 0x1C0000 -sz 0x10000 -o dump.hex --format hex --sbl read_sbl.vbf
+```
 
-В попытках уменьшить количество открытий и закрытий КАН каналов, решил долговременно хранить их в сущности под названием J2534Info.
-Но наткнулся на то, что канал открытый в одном потоке вызывает аварийное отключение устройства при попытке использовать в другом.
-Данное поведение проявилось на адаптере MongoosePro JLR. Возможно, с другими устройствами ситуация аналогичная. В итоге, создал сущность J2534ChannelProvider.
-С помощью этой сущности можно открывать все каналы, по какой-либо поддерживаемой платформе. А также открывать один канал, если нужно обратиться к конкретному ЭБУ.
-Первая возможность используется в флешерах, чтобы увести устройства во всех сетях в сон. Вторая для работы с шиной конкретного ЭБУ, например, в логгерах.
+* `-s`/`-sz` — адрес и размер в hex; `--format hex|bin`; `-o` — файл результата.
+* `--no-sbl-auth` — пропустить SecurityAccess к SBL (для резидентных SBL без 0x27).
+* Дамп сохраняется даже при неполном вердикте целостности; статус CRC печатается
+  и пишется в лог.
 
+### `pin` — подбор SecurityAccess PIN (CEM)
 
-## Тут нужно описать тонкости VAG TP20 с которыми столкнулся в рамках его реализации
+```
+VolvoFlasher pin                 # CEM-режим по умолчанию
+VolvoFlasher pin -p AABBCCDDEE   # ручной режим: старт с заданного значения
+```
+
+По умолчанию сканируется окно `0xFFFF000000…0xFFFFFFFFFF` (старшие байты
+зафиксированы на `FFFF`, 2^24 кандидатов) сверху вниз до нижней границы.
+Найденное значение вида `FFFFxxxxxx` — это **hex-коллизия**, открывающая
+SecurityAccess данного блока, а не заводской PIN из дампа CEM.
+`-d` (вниз), `--floor`/`--ceil` (явное окно) и `-p` (стартовое значение) —
+экспертный ручной режим.
+
+### Прочие команды
+
+| Команда | Действие |
+|---|---|
+| `wakeup` | функциональный сброс сети: `11 11`, затем `11 81` на `0x7DF` — сбрасывает все услышавшие модули, а не «будит» их |
+| `diag` | проверка связи без записи: extended session + чтение серийника и ID ПО |
+| `reset` | адресный ECUReset (`11 01`); `--functional` — аварийный broadcast `11 81` на `0x7DF` |
+| `program` | вход в функциональный programming mode P3; `--hold N` держит TesterPresent N секунд после входа |
+| `uds-raw` | сырые UDS-запросы и печать ответов, см. ниже |
+
+### `uds-raw` — сырые запросы
+
+```
+VolvoFlasher uds-raw -f p3 -e 0x10 --wake --session ext --data "22 F1 90"
+```
+
+* `--data "hex"` — повторяемый ключ, каждый аргумент = отдельный запрос/ответ.
+* `--sbl file.vbf` — загрузить и стартовать RAM-SBL и держать сессию для запросов
+  к нему; `--program-mode` действует как во `flash`.
+* `--wake` — burst `10 82` на `0x7DF` перед запросами; `--session` — вход в сессию
+  (`none|default|programming|ext|extended` или hex-байт `01..7F`); `--no-wakeup` —
+  не слать финальный ECUReset после SBL-сессии.
+
+---
+
+## VolvoDiag
+
+Диагностическая утилита: UDS/OBD-II, сырой CAN, сценарии. Общие ключи те же
+(`-d/-f/-e/-b/--debug`). Ошибки аргументов завершают процесс с кодом **2**,
+отказ адаптера — **3**, таймаут шины — **4**, негативный ответ ECU — **5**,
+провал проверки ответа — **6** (см. таблицу ниже).
+
+### Риск команд и `--yes`
+
+Команды, меняющие устойчивое состояние блока (запись DID, сброс, очистка DTC,
+RoutineControl start/stop/scan, а также шаги сценариев с сервисами 11/14/2E/31/34/36),
+требуют подтверждения `--yes`. Остальные — чтение и смену сессии — выполняются сразу.
+
+### Устройства и конфигурация
+
+| Команда | Действие |
+|---|---|
+| `list-devices` | список доступных J2534-адаптеров |
+| `buses -f p3` | настроенные шины и ECU платформы |
+
+### Идентификация и сессии
+
+| Команда | Действие |
+|---|---|
+| `ident` | базовая идентификация ECU |
+| `send --data "22 F1 90"` | произвольный UDS-запрос; `--format payload|frame`, `--session`, `--timeout-ms` |
+| `session --type extended` | DiagnosticSessionControl (10) |
+| `tester-present [--interval-ms N]` | TesterPresent (3E); с интервалом держит сессию живой, пока работает процесс |
+| `ecu-scan` | опрос сконфигурированных ECU платформы |
+| `reset [--type hard] --yes` | ECUReset (11); без `--yes` отклоняется; `--functional` — аварийный broadcast |
+
+### DataByIdentifier
+
+```
+VolvoDiag did read -f p3 -e 0x10 --id F18C --id F1AF
+VolvoDiag did write -f p3 -e 0x10 --id F1A0 --data "01 02" --yes
+VolvoDiag did scan -f p3 -e 0x10 --from D100 --to D1FF -o did_scan.csv
+```
+
+### Диагностические коды (DTC)
+
+| Команда | Действие |
+|---|---|
+| `dtc read [--status-mask FF] [--confirmed] [-o out.csv]` | reportDTCByStatusMask (19 02) |
+| `dtc clear --yes` | очистка (14 FF FF FF) |
+| `dtc snapshot --record ...` | снимки/freeze frame (19 04) |
+| `dtc extended ...` | расширенные записи (19 06) |
+
+### RoutineControl
+
+```
+VolvoDiag routine start -f p3 -e 0x10 --id 0301 --data "00001400" --yes
+VolvoDiag routine results -f p3 -e 0x10 --id 0301
+VolvoDiag routine routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
+```
+
+### OBD-II
+
+`obd vin`, `obd pid --pid ...`, `obd dtc-read`, `obd dtc-clear --yes` —
+стандартные mode 01/03/04/09 поверх CAN.
+
+### Сырой CAN
+
+| Команда | Действие |
+|---|---|
+| `can send --can-id ... --data ...` | отправка одного кадра |
+| `can request` | кадр + чтение ответов: `--count`, `--response-timeout-ms` (суммарный), фильтры `--filter-id/--filter-range/--filter-mask` |
+| `can periodic` | периодическая отправка |
+| `can replay -o replay.csv` | воспроизведение кадров из CSV монитора |
+| `probe --from 700 --to 7FF --reassemble` | перебор ID запросов single-frame + сбор много-кадровых ответов (`incomplete` = усечено) |
+| `monitor` | монитор шины в CSV; `--count`, `--duration-ms`, baseline-сравнение (`--baseline-compare/--baseline-record`) |
+| `wake` | функциональный diagnostic-broadcast burst c hold-фазой; `--teardown` (сброс сети, требует `--yes`) |
+
+### recon-capture
+
+Захват параметризованных сырых кадров во время работы RAM-stub:
+
+```
+VolvoDiag recon-capture -f p3 --bus "CAN HS" \
+  --req-id 7E0 --rsp-id 7E8 \
+  --load-stub-bin stub.bin --stub-sha256 <sha256> --load-address 0x1400 \
+  --capture-can-id 3C8 --capture-marker "AA BB" \
+  --trigger-routine 0301:00001400 \
+  --health-session "10 03" --health-session-expect "50 03" \
+  --health-did "22 D1 00" --health-did-expect "62 D1 00" \
+  -o capture.csv --manifest manifest.json
+```
+
+Манифест пишется даже при аварийном завершении; SHA-256 обязателен для загружаемого
+стаба; health-гейт выполняется до сравнения reference-байтов.
+
+### Сценарии (`script`)
+
+TOML-сценарий исполняется в одной персистентной UDS-сессии:
+
+```toml
+version = 1
+name = "example"
+prelude = { session = "extended", tester_present = { interval_ms = 2000 } }
+steps = [
+    { name = "serial", uds = "22 F1 8C" },
+    { name = "did",    did_read = ["D100"] },
+    { name = "pause",  delay_ms = 200 },
+]
+```
+
+* `--file scenario.toml`; переменные — `--var NAME=VALUE` (повторяемо),
+  подставляются в строковые значения `${NAME}`; неразрешённый маркер — ошибка загрузки.
+* Шаги с сервисами 11/14/2E/31/34/36 требуют `--yes` (проверяется до открытия устройства).
+* Артефакты в `--output-dir`: `summary.toml`, `scenario.resolved.toml`,
+  `steps.csv`, `did.csv`, опциональный `--trace`.
+* `--dry-run` печатает шаги без открытия устройства.
+
+---
+
+## VolvoLogger
+
+Потоковое логирование параметров блока через динамические DID (2C 02/03 + опрос 22):
+
+```
+VolvoLogger -f p3 -e 0x10 -v params.csv -o log.csv --interval-ms 100 -p 8
+```
+
+| Ключ | Значение |
+|---|---|
+| `-v` | CSV с описанием параметров (обязательный) |
+| `-o` | файл вывода CSV (обязательный) |
+| `-p` | сколько первых колонок печатать в консоль |
+| `--interval-ms` | период опроса (по умолчанию 50) |
+| `--uds-did-base` | база динамических DID (по умолчанию `F200`) |
+| `--uds-did-max-data-size` | максимум байт на один DID (по умолчанию 7) |
+
+Формат CSV параметров — строка заголовка:
+
+```
+Name,Address,Size,DataType,Bitmask,Unit,Signed,I,Factor,Offset,Comment
+RPM,0x1234,2,,rpm,0,0.25,0,Обороты
+```
+
+`Address` и `Size` задают память значения; `Signed` — расширение знака из ширины
+параметра; `Bitmask` накладывается до знакового расширения; `I=1` включает обратную
+конверсию (`factor / (значение + offset)`); иначе `значение * factor + offset`.
+
+Вывод — CSV: колонка времени в секундах и по колонке на параметр. Регистрация DDDID
+выполняется при старте: неудача любого шага (сессия/очистка/определение DID)
+останавливает сбор с явной ошибкой. Остановка — Ctrl+C: потоки корректно завершаются,
+хвост буфера сбрасывается в файл.
+
+---
+
+## Известные ограничения
+
+* **Packed VBF не поддерживается** — образы с `data_format_identifier != 0` отвергаются
+  до любой записи (анпакера нет).
+* **VBF ниже версии 2** отклоняется при разборе: у v1 нет проверяемых блочных CRC.
+* Найденный `pin`-перебором ключ — коллизия SecurityAccess, а не заводской PIN.
+* `flash` после начала стирания неотменяем (см. выше).
+
+## Устройства J2534
+
+Утилиты работают с любыми J2534 DLL (PASS-THRU API). Особенности учтены внутри:
+каналы переиспользуются через `J2534ChannelProvider`, для DiCE `PassThruOpen`
+вызывается с полным именем устройства. Если адаптер не находится — проверьте
+совпадение разрядности (см. «Общие соглашения»).
 
