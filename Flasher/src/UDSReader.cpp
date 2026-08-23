@@ -24,11 +24,6 @@ void setFailure(const std::string& message, const std::function<void(const std::
     throw std::runtime_error(message);
 }
 
-bool hasSecurityPin(const std::array<uint8_t, 5>& pin)
-{
-    return common::hasSecurityPin(pin);
-}
-
 }
 
 UDSReader::UDSReader(j2534::J2534& j2534, FlasherParameters&& flasherParameters,
@@ -108,20 +103,9 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
             getFlasherParameters().ecuId, channels) };
 
         if (_udsReaderParameters.attachRunningSbl) {
-            // A resident/read SBL usually does not implement 0x27, and attaching means it is
-            // already up. Only re-authorize when a PIN was actually given and --no-sbl-auth
-            // was not set; otherwise a doomed 27 01 just fails and triggers the ECUReset cleanup.
-            if (_udsReaderParameters.noSblAuth || !hasSecurityPin(_udsReaderParameters.pin)) {
-                LOG(INFO) << "Skipping running-SBL SecurityAccess ("
-                          << (_udsReaderParameters.noSblAuth ? "--no-sbl-auth" : "no PIN provided")
-                          << "), going straight to upload";
-            }
-            else {
-                setCurrentState(FlasherState::Authorize);
-                if (!common::UDSProtocolCommonSteps::authorizeWithRetry(channel, canId, _udsReaderParameters.pin)) {
-                    setFailure("Running SBL authorization failed", errorUpdater);
-                }
-            }
+            // Attaching to an already-running SBL: it is up, and P3 SBLs do not implement
+            // SecurityAccess - there is nothing to authenticate, go straight to upload.
+            LOG(INFO) << "Attach mode: skipping session/auth prelude, going straight to upload";
         }
         else {
             common::UDSProtocolCommonSteps::keepAlive(channel);
@@ -149,10 +133,6 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
             setCurrentState(FlasherState::StartBootloader);
             if (!common::UDSProtocolCommonSteps::startRoutine(channel, canId, bootloader->header.call)) {
                 setFailure("Bootloader starting failed", errorUpdater);
-            }
-            if (!_udsReaderParameters.noSblAuth
-                && !common::UDSProtocolCommonSteps::authorizeWithRetry(channel, canId, _udsReaderParameters.pin)) {
-                setFailure("SBL post-start authorization failed", errorUpdater);
             }
         }
 

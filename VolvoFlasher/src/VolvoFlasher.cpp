@@ -154,7 +154,7 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 	bool& pinUpward, bool& resetFunctional, unsigned long& programHoldSeconds,
 	ProgramMode& flashProgramMode, ReadFormat& readFormat,
 	std::vector<std::string>& rawData, bool& noWakeup, bool& attachRunningSbl,
-	bool& udsRawWake, uint8_t& udsRawSession, bool& noSblAuth, bool& skipFallAsleep,
+	bool& udsRawWake, uint8_t& udsRawSession, bool& skipFallAsleep,
 	common::PinSearchWindow& pinWindow, bool& pinWindowSet, bool& cliArgsError) {
 	argparse::ArgumentParser program("VolvoFlasher", "1.0", argparse::default_arguments::help);
     const auto addDebugArgument = [](argparse::ArgumentParser& parser) {
@@ -199,8 +199,6 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 		.help("Read through an already running RAM SBL; skips the programming-session broadcast and SBL load/start");
 	read_command.add_argument("--skip-fall-asleep").default_value(false).implicit_value(true).nargs(0)
 		.help("Skip the programming-session broadcast prelude; use when the module is already up (bench, prepared by CEM, or attached)");
-	read_command.add_argument("--no-sbl-auth").default_value(false).implicit_value(true).nargs(0)
-		.help("Skip SecurityAccess (27 01) against the SBL; use with a resident/read SBL that does not implement it");
 
 	argparse::ArgumentParser pin_command("pin", "1.0", argparse::default_arguments::help);
     addDebugArgument(pin_command);
@@ -285,7 +283,6 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 			readFormat = parseReadFormat(read_command.get<std::string>("--format"));
 			flashProgramMode = parseProgramMode(read_command.get<std::string>("--program-mode"));
 			attachRunningSbl = read_command.get<bool>("--attach-running-sbl");
-			noSblAuth = read_command.get<bool>("--no-sbl-auth");
 			skipFallAsleep = read_command.get<bool>("--skip-fall-asleep");
 			runMode = RunMode::Read;
 		}
@@ -1087,7 +1084,7 @@ void writeIntegrityReport(const std::string& dumpPath, const common::UploadReadR
 void readFlash(std::unique_ptr<j2534::J2534> j2534, common::CarPlatform carPlatform, uint8_t ecuId,
 	const std::string& flashPath, unsigned long start, unsigned long datasize, uint64_t pin,
 	const std::string& sblPath, ProgramMode programMode, ReadFormat readFormat, bool attachRunningSbl,
-	bool noSblAuth, bool skipFallAsleepCli, std::optional<uint32_t> baudrateOverride)
+	bool skipFallAsleepCli, std::optional<uint32_t> baudrateOverride)
 {
 	const auto ecuInfo{ common::getEcuInfoByEcuId(carPlatform, ecuId) };
 	if (std::get<0>(ecuInfo).protocolId == ISO15765) {
@@ -1137,7 +1134,6 @@ void readFlash(std::unique_ptr<j2534::J2534> j2534, common::CarPlatform carPlatf
 			common::getPinArray(pin),
 			skipFallAsleep,
 			attachRunningSbl,
-			noSblAuth,
 			static_cast<uint32_t>(start),
 			static_cast<uint32_t>(datasize)
 		};
@@ -1226,7 +1222,6 @@ int main(int argc, const char* argv[]) {
 	bool attachRunningSbl = false;
 	bool udsRawWake = false;
 	uint8_t udsRawSession = 0;
-	bool noSblAuth = false;
 	bool skipFallAsleep = false;
 	common::PinSearchWindow pinWindow;
 	bool pinWindowSet = false;
@@ -1235,7 +1230,7 @@ int main(int argc, const char* argv[]) {
 	const bool optionsOk = getRunOptions(argc, argv, deviceName, baudrateOverride, flashPath, pin, pinSpecified, ecuId, start, datasize,
 		runMode, sblPath, carPlatform, scanPinsUpward, resetFunctional, programHoldSeconds, flashProgramMode,
 		readFormat, rawData, noWakeup, attachRunningSbl,
-		udsRawWake, udsRawSession, noSblAuth, skipFallAsleep, pinWindow, pinWindowSet, cliArgsError);
+		udsRawWake, udsRawSession, skipFallAsleep, pinWindow, pinWindowSet, cliArgsError);
 	if (cliArgsError) {
 		return 2;
 	}
@@ -1315,7 +1310,7 @@ int main(int argc, const char* argv[]) {
 			}
 			else if (runMode == RunMode::Read) {
 				readFlash(std::move(j2534), carPlatform, ecuId, flashPath, start, datasize,
-					pin, sblPath, flashProgramMode, readFormat, attachRunningSbl, noSblAuth,
+					pin, sblPath, flashProgramMode, readFormat, attachRunningSbl,
 					skipFallAsleep, baudrateOverride);
 			}
 			else if (runMode == RunMode::Flash) {
