@@ -37,6 +37,10 @@ public:
     // the channel cannot be opened - the result is always a usable channel.
     std::unique_ptr<j2534::J2534Channel> getChannelForEcu(uint32_t ecuId) const;
 
+    // Opens a UDS channel addressed to an arbitrary CAN id: bus parameters come from the
+    // configured bus hosting this id, falling back to the first UDS bus of the platform.
+    std::unique_ptr<j2534::J2534Channel> getChannelForCanId(uint32_t canId) const;
+
 private:
     j2534::J2534& _j2534;
     CarPlatform _carPlatform;

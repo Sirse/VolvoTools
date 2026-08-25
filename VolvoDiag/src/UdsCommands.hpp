@@ -18,6 +18,7 @@ void runScan(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& op
 void runSession(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runTesterPresent(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runReset(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
+void runGatewayState(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runRoutine(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runRoutineScan(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runDtcRead(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);

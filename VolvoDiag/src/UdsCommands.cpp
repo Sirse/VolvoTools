@@ -994,6 +994,60 @@ void runDtcExtended(const std::vector<j2534::DeviceInfo>& devices, const RunOpti
         common::uds::ReadDTCSubFunction::ReportDTCExtendedDataRecordByDTCNumber, "extended");
 }
 
+void runGatewayState(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
+{
+    ensureUdsPlatform(options.carPlatform);
+    const auto device = selectSingleDevice(devices, options.deviceName);
+    auto j2534 = openDevice(device);
+    common::J2534ChannelProvider provider{*j2534, options.carPlatform, options.baudrateOverride};
+    auto channel = provider.getChannelForCanId(options.gatewayCanId);
+
+    common::RoutineSubFunction subFunction{common::RoutineSubFunction::Start};
+    const char* label = "start";
+    if (options.gatewayStop) {
+        subFunction = common::RoutineSubFunction::Stop;
+        label = "stop";
+    }
+    else if (options.gatewayResults) {
+        subFunction = common::RoutineSubFunction::RequestResults;
+        label = "results";
+    }
+
+    std::vector<uint8_t> optionRecord;
+    if (subFunction == common::RoutineSubFunction::Start) {
+        optionRecord = {options.gatewayTargetAddress, options.gatewayStateByte};
+    }
+    const auto request = common::sdaRoutineRequest(subFunction, common::kGsaRoutineId, optionRecord);
+
+    LOG(INFO) << "gateway-state " << label << " device=" << device.deviceName
+              << " canId=0x" << std::hex << options.gatewayCanId
+              << " targetAddr=0x" << static_cast<unsigned>(options.gatewayTargetAddress)
+              << " stateByte=0x" << static_cast<unsigned>(options.gatewayStateByte);
+    std::cout << "GatewayStateAccess " << label << ": CAN id 0x" << std::hex
+              << options.gatewayCanId << ", targetAddr=0x"
+              << static_cast<unsigned>(options.gatewayTargetAddress) << ", stateByte=0x"
+              << static_cast<unsigned>(options.gatewayStateByte) << std::endl;
+
+    const auto payload = udsPayload(processUds(*channel, options.gatewayCanId, request,
+                                               options.timeoutMs));
+    // Raw response first: this command doubles as the calibration probe for the
+    // routineStatusRecord layout.
+    std::cout << "Response: " << formatBytes(payload) << std::endl;
+    try {
+        common::validateRoutineControlResponse(payload, subFunction, common::kGsaRoutineId);
+    }
+    catch (const std::exception& ex) {
+        throw DiagError(ExitCode::ValidationError,
+            std::string("Unexpected GatewayStateAccess response: ") + ex.what()
+            + "; payload=" + formatBytes(payload));
+    }
+    if (payload.size() > 4) {
+        std::cout << "routineStatusRecord: "
+                  << formatBytes({payload.begin() + 4, payload.end()}) << std::endl;
+    }
+    std::cout << "OK" << std::endl;
+}
+
 void runReset(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
 {
     if (!options.confirmDestructive) {

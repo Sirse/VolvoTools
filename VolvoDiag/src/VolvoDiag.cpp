@@ -83,6 +83,9 @@ int main(int argc, const char* argv[])
         case Command::Wake:
             runWake(devices, options);
             return 0;
+        case Command::GatewayState:
+            runGatewayState(devices, options);
+            return 0;
         case Command::Probe:
             runProbe(devices, options);
             return 0;

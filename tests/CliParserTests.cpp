@@ -389,6 +389,35 @@ TEST(Cli, ProbeRejectsEmptyAndOversizedData)
         "--data", "01 02 03 04 05 06 07 08"}, o));
 }
 
+TEST(Cli, GatewayStateParsesAndRequiresYes)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--target", "E0", "--state", "03", "--yes"}, o));
+    EXPECT_EQ(o.command, Command::GatewayState);
+    EXPECT_EQ(o.gatewayCanId, 0x764u);
+    EXPECT_EQ(o.gatewayTargetAddress, 0xE0);
+    EXPECT_EQ(o.gatewayStateByte, 0x03);
+    EXPECT_FALSE(o.gatewayStop);
+    EXPECT_FALSE(o.gatewayResults);
+
+    // State-changing: refused without --yes.
+    RunOptions no;
+    EXPECT_FALSE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--target", "E0"}, no));
+}
+
+TEST(Cli, GatewayStateStopAndResultsAreExclusive)
+{
+    RunOptions o;
+    EXPECT_FALSE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--target", "E0", "--stop", "--results", "--yes"}, o));
+
+    ASSERT_TRUE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--target", "15", "--stop", "--yes"}, o));
+    EXPECT_TRUE(o.gatewayStop);
+}
+
 TEST(Cli, ProbeUsesOutputForCsv)
 {
     RunOptions o;

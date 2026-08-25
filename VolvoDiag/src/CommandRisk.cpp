@@ -21,6 +21,7 @@ CommandRisk commandRisk(Command command)
     case Command::CanPeriodic:
     case Command::CanReplay:
     case Command::Wake:
+    case Command::GatewayState:
     case Command::Session:
     case Command::TesterPresent:
     case Command::ReconCapture:

@@ -44,6 +44,7 @@ enum class Command {
     ObdPid,
     ObdDtcRead,
     ObdDtcClear,
+    GatewayState,
     Script,
     ReconCapture,
 };
@@ -94,6 +95,12 @@ struct RunOptions {
     bool preserveReplayTiming{true};
     std::string replayInputPath;
     std::string canOutputPath;
+    // gateway-state command
+    uint32_t gatewayCanId{0x764};
+    uint8_t gatewayTargetAddress{0xE0};
+    uint8_t gatewayStateByte{0x00};
+    bool gatewayStop{false};
+    bool gatewayResults{false};
     uint32_t wakeCanId{0x7DF};
     std::vector<uint8_t> wakePayload{0x10, 0x82};
     std::vector<uint8_t> wakeHoldPayload{0x3E, 0x80};

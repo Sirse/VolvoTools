@@ -605,6 +605,27 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     wakeCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000})
         .help("J2534 write timeout");
 
+    argparse::ArgumentParser gatewayStateCommand("gateway-state");
+    gatewayStateCommand.add_description(
+        "GatewayStateAccess (31 xx 03 00): route the diagnostic gateway to a sub-node ECU "
+        "(e.g. FLR behind FSM on CAN id 764). RID 0x0300 is fixed; start carries "
+        "targetAddr + stateByte in the option record. Prints the raw response for calibration.");
+    addCommonConnectionArguments(gatewayStateCommand);
+    gatewayStateCommand.add_argument("--gateway").required()
+        .help("Gateway CAN request id (hex), e.g. 764");
+    gatewayStateCommand.add_argument("--target").required()
+        .help("Target ECU diagnostic address for the option record (hex), e.g. E0");
+    gatewayStateCommand.add_argument("--state").default_value(std::string{"00"})
+        .help("Gateway state byte of the option record (hex)");
+    gatewayStateCommand.add_argument("--stop").default_value(false).implicit_value(true).nargs(0)
+        .help("Send stop (31 02) instead of start");
+    gatewayStateCommand.add_argument("--results").default_value(false).implicit_value(true).nargs(0)
+        .help("Request results (31 03) instead of start");
+    gatewayStateCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000})
+        .help("UDS response timeout");
+    gatewayStateCommand.add_argument("--yes").default_value(false).implicit_value(true).nargs(0)
+        .help("Confirm the state-changing gateway request");
+
     argparse::ArgumentParser didCommand("did");
     didCommand.add_description("Read, write or scan DataByIdentifier values");
 
@@ -901,6 +922,7 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     program.add_subparser(canCommand);
     program.add_subparser(probeCommand);
     program.add_subparser(wakeCommand);
+    program.add_subparser(gatewayStateCommand);
     program.add_subparser(didCommand);
     program.add_subparser(scanCommand);
     program.add_subparser(sessionCommand);
@@ -1106,6 +1128,33 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             }
             if (options.intervalMs == 0) {
                 throw std::runtime_error("--interval-ms must be greater than zero");
+            }
+            return true;
+        }
+        if (program.is_subcommand_used(gatewayStateCommand)) {
+            options.command = Command::GatewayState;
+            readCommonConnectionArguments(gatewayStateCommand, options);
+            options.gatewayCanId = parseHexId(gatewayStateCommand.get<std::string>("--gateway"));
+            ensureCanIdFits(options.gatewayCanId, "--gateway");
+            const auto target = parseHexId(gatewayStateCommand.get<std::string>("--target"));
+            if (target > 0xFF) {
+                throw std::runtime_error("--target must fit in one byte");
+            }
+            options.gatewayTargetAddress = static_cast<uint8_t>(target);
+            const auto state = parseHexId(gatewayStateCommand.get<std::string>("--state"));
+            if (state > 0xFF) {
+                throw std::runtime_error("--state must fit in one byte");
+            }
+            options.gatewayStateByte = static_cast<uint8_t>(state);
+            options.gatewayStop = gatewayStateCommand.get<bool>("--stop");
+            options.gatewayResults = gatewayStateCommand.get<bool>("--results");
+            if (options.gatewayStop && options.gatewayResults) {
+                throw std::runtime_error("--stop and --results are mutually exclusive");
+            }
+            options.timeoutMs = gatewayStateCommand.get<size_t>("--timeout-ms");
+            // The GSA start changes the gateway routing state: never run it implicitly.
+            if (!gatewayStateCommand.get<bool>("--yes")) {
+                throw std::runtime_error("gateway-state is a state-changing request; pass --yes to confirm");
             }
             return true;
         }

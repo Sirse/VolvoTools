@@ -141,4 +141,40 @@ std::unique_ptr<j2534::J2534Channel> J2534ChannelProvider::getChannelForEcu(uint
     return channel;
 }
 
+std::unique_ptr<j2534::J2534Channel> J2534ChannelProvider::getChannelForCanId(uint32_t canId) const
+{
+    const auto conf{ getConfigurationInfoByCarPlatform(_carPlatform) };
+    const BusConfiguration* hostingBus = nullptr;
+    for (const auto& bus : conf.busInfo) {
+        for (const auto& ecu : bus.ecuInfo) {
+            if (ecu.canId == canId) {
+                hostingBus = &bus;
+                break;
+            }
+        }
+        if (hostingBus != nullptr) {
+            break;
+        }
+    }
+    if (hostingBus == nullptr) {
+        // Unknown id: fall back to the first UDS bus of the platform.
+        for (const auto& bus : conf.busInfo) {
+            if (bus.protocolId == ISO15765) {
+                hostingBus = &bus;
+                break;
+            }
+        }
+    }
+    if (hostingBus == nullptr) {
+        throw std::runtime_error("No UDS bus configured for this platform");
+    }
+    auto channel = createChannelByBusConf(_j2534, *hostingBus, canId, _baudrateOverride);
+    if (!channel) {
+        throw std::runtime_error("Failed to open J2534 channel for CAN id");
+    }
+    LOG(INFO) << "J2534ChannelProvider getChannelForCanId canId=0x" << std::hex << canId
+        << " baudrate=" << hostingBus->baudrate;
+    return channel;
+}
+
 } // namespace common
