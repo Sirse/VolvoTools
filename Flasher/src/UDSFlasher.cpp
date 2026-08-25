@@ -5,6 +5,7 @@
 
 #include <common/CliSupport.hpp>
 #include <common/CommonData.hpp>
+#include <common/Gateway.hpp>
 #include <common/protocols/UDSProtocolCommonSteps.hpp>
 #include <common/protocols/UDSRequest.hpp>
 #include <common/Util.hpp>
@@ -80,6 +81,41 @@ namespace flasher {
             }
             auto& channel{ common::getChannelByEcuId(_flasherParameters.carPlatform, _flasherParameters.ecuId, _channels) };
             common::UDSProtocolCommonSteps::keepAlive(channel);
+        }
+
+        // GatewayStateAccess preamble: needed only when the target is a configured
+        // gateway sub-node (e.g. FLR behind the FSM). Skipped for direct ECUs and for the
+        // attach path (the SBL is already up, so routing is already in place). TODO:
+        // emit GSA stop on teardown once a reference trace confirms SDA does.
+        void enterGateway()
+        {
+            _stateUpdater(FlasherState::EnterGateway);
+            if (_udsFlasherParameters.attachRunningSbl) {
+                LOG(INFO) << "Attach mode: gateway already routed, skipping GatewayStateAccess";
+                return;
+            }
+            common::GatewayRoute route;
+            const auto& configuration = getConfigurationInfoByCarPlatform(_flasherParameters.carPlatform);
+            if (!common::resolveGatewayRoute(configuration, _flasherParameters.ecuId, route)) {
+                LOG(INFO) << "No gateway route for this ECU, skipping GatewayStateAccess";
+                return;
+            }
+            auto& channel{ common::getChannelByEcuId(_flasherParameters.carPlatform, _flasherParameters.ecuId, _channels) };
+            const auto request = common::sdaRoutineRequest(common::RoutineSubFunction::Start,
+                common::kGsaRoutineId,
+                { static_cast<uint8_t>(route.subnodeAddress & 0xFF), _udsFlasherParameters.gatewayStateByte });
+            try {
+                common::UDSRequest udsRequest{ route.endpoint.canId, request };
+                const auto payload = common::udsPayload(udsRequest.process(channel));
+                common::validateRoutineControlResponse(payload, common::RoutineSubFunction::Start,
+                    common::kGsaRoutineId);
+                LOG(INFO) << "GatewayStateAccess ok, targetAddr=0x" << std::hex
+                    << static_cast<unsigned>(route.subnodeAddress) << " stateByte=0x"
+                    << static_cast<unsigned>(_udsFlasherParameters.gatewayStateByte);
+            }
+            catch (const std::exception& ex) {
+                setFailed("GatewayStateAccess failed: " + std::string(ex.what()));
+            }
         }
 
         void authorize()
@@ -269,6 +305,7 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
             struct StartWork,
             struct FallAsleep,
             struct KeepAlive,
+            struct EnterGateway,
             struct Authorize,
             struct LoadBootloader,
             struct StartBootloader,
@@ -307,7 +344,8 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
         {
             auto plan = control.plan();
             plan.change<FallAsleep, KeepAlive>();
-            plan.change<KeepAlive, Authorize>();
+            plan.change<KeepAlive, EnterGateway>();
+            plan.change<EnterGateway, Authorize>();
             plan.change<Authorize, LoadBootloader>();
             plan.change<LoadBootloader, StartBootloader>();
             plan.change<StartBootloader, WriteFlash>();
@@ -335,6 +373,13 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
         void enter(PlanControl& control)
         {
             control.context().keepAlive();
+        }
+    };
+
+    struct EnterGateway : public BaseState {
+        void enter(PlanControl& control)
+        {
+            control.context().enterGateway();
         }
     };
 

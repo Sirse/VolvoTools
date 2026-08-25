@@ -5,6 +5,7 @@ namespace flasher {
 enum class FlasherState {
     Initial,
     FallAsleep,
+    EnterGateway,
     Authorize,
     LoadBootloader,
     StartBootloader,

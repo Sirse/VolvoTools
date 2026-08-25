@@ -154,7 +154,7 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 	bool& pinUpward, bool& resetFunctional, unsigned long& programHoldSeconds,
 	ProgramMode& flashProgramMode, ReadFormat& readFormat,
 	std::vector<std::string>& rawData, bool& noWakeup, bool& attachRunningSbl,
-	bool& udsRawWake, uint8_t& udsRawSession, bool& skipFallAsleep,
+	unsigned long& gatewayStateByte, bool& udsRawWake, uint8_t& udsRawSession, bool& skipFallAsleep,
 	common::PinSearchWindow& pinWindow, bool& pinWindowSet, bool& cliArgsError) {
 	argparse::ArgumentParser program("VolvoFlasher", "1.0", argparse::default_arguments::help);
     const auto addDebugArgument = [](argparse::ArgumentParser& parser) {
@@ -184,6 +184,8 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 		.help("Flash through an already running RAM SBL; skips the programming-session broadcast and SBL load/start");
 	flash_command.add_argument("--skip-fall-asleep").default_value(false).implicit_value(true).nargs(0)
 		.help("Skip the programming-session broadcast prelude; use when the module is already up (bench, prepared by CEM, or attached)");
+	flash_command.add_argument("--gateway-state").scan<'x', unsigned>().default_value(0u)
+		.help("GatewayStateAccess stateByte for gateway sub-node targets (e.g. FLR behind FSM); ignored for direct ECUs");
 
 	argparse::ArgumentParser read_command("read", "1.0", argparse::default_arguments::help);
     addDebugArgument(read_command);
@@ -267,6 +269,7 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 			flashProgramMode = parseProgramMode(flash_command.get<std::string>("--program-mode"));
 			attachRunningSbl = flash_command.get<bool>("--attach-running-sbl");
 			skipFallAsleep = flash_command.get<bool>("--skip-fall-asleep");
+			gatewayStateByte = flash_command.get<unsigned long>("--gateway-state");
 			runMode = RunMode::Flash;
 		}
 		else if (program.is_subcommand_used(read_command)) {
@@ -384,6 +387,9 @@ public:
         case FlasherState::FallAsleep:
             std::cout << "Go to sleep";
             break;
+        case FlasherState::EnterGateway:
+            std::cout << "Gateway routing";
+            break;
         case FlasherState::Authorize:
             std::cout << "Authorizing";
             break;
@@ -476,7 +482,8 @@ void findPin2(j2534::J2534& j2534, common::CarPlatform carPlatform, uint8_t ecuI
 void UDSFlash(common::CarPlatform carPlatform, uint8_t ecuId,
 	std::unique_ptr<j2534::J2534> j2534, std::optional<uint32_t> baudrateOverride, uint64_t pin,
 	const std::string& flashPath,
-	const std::string& sblPath, ProgramMode programMode, bool attachRunningSbl, bool skipFallAsleepCli)
+	const std::string& sblPath, ProgramMode programMode, bool attachRunningSbl, bool skipFallAsleepCli,
+	uint8_t gatewayStateByte)
 {
 	LOG(INFO) << "UDS flash start platform=" << static_cast<int>(carPlatform)
 		<< " ecu=0x" << std::hex << static_cast<int>(ecuId)
@@ -530,7 +537,8 @@ void UDSFlash(common::CarPlatform carPlatform, uint8_t ecuId,
 	flasher::UDSFlasherParameters udsFlasherParameters{
 		{ (pin >> 32) & 0xFF, (pin >> 24) & 0xFF, (pin >> 16) & 0xFF, (pin >> 8) & 0xFF, pin & 0xFF },
 		skipFallAsleep,
-		attachRunningSbl };
+		attachRunningSbl,
+		static_cast<uint8_t>(gatewayStateByte & 0xFF) };
 	flasher::UDSFlasher flasher{ *j2534, std::move(flasherParameters), std::move(udsFlasherParameters) };
 	FlasherCallback callback;
 	flasher.registerCallback(callback);
@@ -1221,6 +1229,7 @@ int main(int argc, const char* argv[]) {
 	bool noWakeup = false;
 	bool attachRunningSbl = false;
 	bool udsRawWake = false;
+	unsigned long gatewayStateByte = 0;
 	uint8_t udsRawSession = 0;
 	bool skipFallAsleep = false;
 	common::PinSearchWindow pinWindow;
@@ -1229,7 +1238,7 @@ int main(int argc, const char* argv[]) {
 	const auto devices = common::getAvailableDevices();
 	const bool optionsOk = getRunOptions(argc, argv, deviceName, baudrateOverride, flashPath, pin, pinSpecified, ecuId, start, datasize,
 		runMode, sblPath, carPlatform, scanPinsUpward, resetFunctional, programHoldSeconds, flashProgramMode,
-		readFormat, rawData, noWakeup, attachRunningSbl,
+		readFormat, rawData, noWakeup, attachRunningSbl, gatewayStateByte,
 		udsRawWake, udsRawSession, skipFallAsleep, pinWindow, pinWindowSet, cliArgsError);
 	if (cliArgsError) {
 		return 2;
@@ -1319,7 +1328,7 @@ int main(int argc, const char* argv[]) {
 					throw std::runtime_error("Only UDS (ISO15765) P3 ECUs are supported");
 				}
 				UDSFlash(carPlatform, ecuId, std::move(j2534), baudrateOverride, pin, flashPath, sblPath, flashProgramMode,
-					attachRunningSbl, skipFallAsleep);
+					attachRunningSbl, skipFallAsleep, static_cast<uint8_t>(gatewayStateByte & 0xFF));
 			}
 			else if (runMode == RunMode::Diag) {
 				UDSDiag(carPlatform, ecuId, *j2534, baudrateOverride);
