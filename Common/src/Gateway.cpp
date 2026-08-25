@@ -79,21 +79,4 @@ void validateRoutineControlResponse(const std::vector<uint8_t>& payload,
     }
 }
 
-std::string sdaRoutineName(SdaRoutine routine)
-{
-    switch (routine) {
-    case SdaRoutine::ActivateSBL:
-        return "ActivateSBL";
-    case SdaRoutine::EraseMemory:
-        return "EraseMemory";
-    case SdaRoutine::CheckProgrammingDependencies:
-        return "CheckProgrammingDependencies";
-    case SdaRoutine::CheckValidApplication:
-        return "CheckValidApplication";
-    case SdaRoutine::GatewayStateAccess:
-        return "GatewayStateAccess";
-    }
-    return "unknown";
-}
-
 } // namespace common

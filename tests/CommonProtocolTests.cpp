@@ -535,12 +535,6 @@ TEST(GsaCodec, ValidatesPositiveResponse)
         std::exception);
 }
 
-TEST(GsaCodec, RoutineNames)
-{
-    EXPECT_EQ(sdaRoutineName(SdaRoutine::ActivateSBL), "ActivateSBL");
-    EXPECT_EQ(sdaRoutineName(SdaRoutine::GatewayStateAccess), "GatewayStateAccess");
-}
-
 // ---- P3-only platform parsing ---------------------------------------------
 
 // Every value of the P3 family resolves, and legacy p3 still means Y285/Y286/Y381.

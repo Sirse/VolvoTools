@@ -9,26 +9,15 @@
 
 namespace common {
 
-// The route SDA uses to reach a target bus through the gateway: which tester endpoint to talk
-// to, and the sub-network/sub-node selector bytes carried in the GatewayStateAccess request.
+// The route to a gateway sub-node target: the tester endpoint and the sub-node address
+// that goes into the GatewayStateAccess option record (31 01 03 00 <targetAddr>
+// <stateByte> - the layout is confirmed against the SDA binary, see
+// docs/GSA_IMPLEMENTATION_PLAN.md).
 struct GatewayRoute {
     GatewayEndpoint endpoint;
-    uint32_t subnetwork = 0;
     // targetAddr of the GatewayStateAccess option record: the diagnostic address of the
     // ECU sitting behind the gateway (e.g. FLR = 0xE0 behind the FSM on CAN id 764).
     uint32_t subnodeAddress = 0;
-    // Raw option bytes appended to the GatewayStateAccess request when the caller wants to
-    // drive the exact wire content. Empty means "use subnetwork/subnodeAddress".
-    std::vector<uint8_t> rawOptions;
-};
-
-// A named SDA routine, expressed over the generic RoutineControl codec.
-enum class SdaRoutine {
-    ActivateSBL,
-    EraseMemory,
-    CheckProgrammingDependencies,
-    CheckValidApplication,
-    GatewayStateAccess,
 };
 
 // RoutineControl sub-functions; GatewayStateAccess uses all three (start carries the
