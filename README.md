@@ -65,6 +65,9 @@ VolvoFlasher flash -f p3 -e 0x10 -i firmware.vbf -s sbl.vbf --program-mode bench
   programming-session прелюдию.
 * `--attach-running-sbl` — прошить через уже загруженный RAM-SBL (без загрузки/старта).
 * `--skip-fall-asleep` — пропустить broadcast-прелюдию (модуль уже поднят).
+* `--gateway-state <hex>` — байт состояния для GatewayStateAccess; шаг выполняется
+  автоматически, только если цель помечена в конфигурации как субнода шлюза
+  (`gatewaySubnode`, например FLR за FSM), для прямых ECU игнорируется.
 
 **Прерывание.** До начала стирания Ctrl+C корректно останавливает процесс с полным
 teardown. После первой erase-операции прошивка **неотменяема** и доводится до конца:
@@ -192,6 +195,23 @@ VolvoDiag routine routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
 | `probe --from 700 --to 7FF --reassemble` | перебор ID запросов single-frame + сбор много-кадровых ответов (`incomplete` = усечено) |
 | `monitor` | монитор шины в CSV; `--count`, `--duration-ms`, baseline-сравнение (`--baseline-compare/--baseline-record`) |
 | `wake` | функциональный diagnostic-broadcast burst c hold-фазой; `--teardown` (сброс сети, требует `--yes`) |
+| `gateway-state` | GatewayStateAccess (31 xx 03 00) — маршрутизация шлюза на субнодовый ECU; требует `--yes`, печатает сырой ответ |
+
+### `gateway-state` — маршрутизация шлюза
+
+Субнодовые ECU (например, FLR `E0` за FSM на общем CAN id `764`) отвечают на
+Unlock/ActivateSBL только после перевода шлюза:
+
+```
+VolvoDiag gateway-state -f p3 --gateway 764 --target E0 --state 00 --yes   # старт
+VolvoDiag gateway-state -f p3 --gateway 764 --stop  --yes                  # стоп
+VolvoDiag gateway-state -f p3 --gateway 764 --results --yes                # статус
+```
+
+RID зафиксирован (`0x0300`); команда печатает сырой ответ и
+`routineStatusRecord` — это стенд для калибровки `stateByte`. Во флешере шаг
+выполняется автоматически для целей, помеченных в конфигурации как субнода.
+| `gateway-state` | GatewayStateAccess (31 xx 03 00) — маршрутизация шлюза на субнодовый ECU; требует `--yes`, печатает сырой ответ |
 
 ### recon-capture
 
