@@ -607,9 +607,10 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
 
     argparse::ArgumentParser gatewayStateCommand("gateway-state");
     gatewayStateCommand.add_description(
-        "GatewayStateAccess (31 xx 03 00): route the diagnostic gateway to a sub-node ECU "
-        "(e.g. FLR behind FSM on CAN id 764). RID 0x0300 is fixed; start carries "
-        "targetAddr + stateByte in the option record. Prints the raw response for calibration.");
+        "EXPERIMENTAL GatewayStateAccess (31 xx 03 00): route the diagnostic gateway to a "
+        "sub-node ECU (e.g. FLR behind FSM on CAN id 764). RID 0x0300 is fixed; start carries "
+        "targetAddr + stateByte. Prints the raw response for calibration - stateByte is NOT "
+        "calibrated yet, 0x00 is a guess.");
     addCommonConnectionArguments(gatewayStateCommand);
     gatewayStateCommand.add_argument("--gateway").required()
         .help("Gateway CAN request id (hex), e.g. 764");

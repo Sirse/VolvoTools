@@ -185,7 +185,7 @@ bool getRunOptions(int argc, const char* argv[], std::string& deviceName,
 	flash_command.add_argument("--skip-fall-asleep").default_value(false).implicit_value(true).nargs(0)
 		.help("Skip the programming-session broadcast prelude; use when the module is already up (bench, prepared by CEM, or attached)");
 	flash_command.add_argument("--gateway-state").scan<'x', unsigned>().default_value(0u)
-		.help("GatewayStateAccess stateByte for gateway sub-node targets (e.g. FLR behind FSM); ignored for direct ECUs");
+		.help("EXPERIMENTAL: GatewayStateAccess stateByte for gateway sub-node targets; 0x00 is an uncalibrated guess, and no shipped ECU is marked as a sub-node");
 
 	argparse::ArgumentParser read_command("read", "1.0", argparse::default_arguments::help);
     addDebugArgument(read_command);

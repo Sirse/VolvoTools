@@ -85,11 +85,19 @@ namespace flasher {
 
         // GatewayStateAccess preamble: needed only when the target is a configured
         // gateway sub-node (e.g. FLR behind the FSM). Skipped for direct ECUs and for the
-        // attach path (the SBL is already up, so routing is already in place). TODO:
-        // emit GSA stop on teardown once a reference trace confirms SDA does.
+        // attach path (the SBL is already up, so routing is already in place).
+        // EXPERIMENTAL: frame format is confirmed, but stateByte is NOT calibrated - the default
+        // 0x00 is an unverified hypothesis. The step fires only for ECUs marked gatewaySubnode
+        // in the vehicle configuration; the shipped configuration marks none, so at runtime
+        // it stays dormant until a bench run calibrates it.
+        //
+        // GSA teardown is deliberately not sent: the SDA 4.7.0.2 log shows it does not stop
+        // routines mid-flow, and there is no calibration for a stop here either. Revisit if
+        // a reference trace ever shows otherwise.
         void enterGateway()
         {
             _stateUpdater(FlasherState::EnterGateway);
+            LOG(WARNING) << "EXPERIMENTAL GatewayStateAccess: stateByte is uncalibrated";
             if (_udsFlasherParameters.attachRunningSbl) {
                 LOG(INFO) << "Attach mode: gateway already routed, skipping GatewayStateAccess";
                 return;
