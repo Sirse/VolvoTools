@@ -48,7 +48,4 @@ std::vector<uint8_t> sdaRoutineRequest(RoutineSubFunction subFunction, uint16_t 
 void validateRoutineControlResponse(const std::vector<uint8_t>& payload,
                                     RoutineSubFunction subFunction, uint16_t routineId);
 
-// Human-readable name for a named SDA routine (for logs/CLI output).
-std::string sdaRoutineName(SdaRoutine routine);
-
 } // namespace common
