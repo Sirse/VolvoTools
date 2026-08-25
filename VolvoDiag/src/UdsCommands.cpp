@@ -1137,8 +1137,12 @@ void runRoutine(const std::vector<j2534::DeviceInfo>& devices, const RunOptions&
     runReported("routine", ecuLabel, request, [&]() {
         const auto payload = udsPayload(processUds(*channel, canId, request, options.timeoutMs));
         try {
-            common::validateRoutineControlResponse(payload, options.routineSubFunction == 0x01,
-                                                   options.routineId);
+            const auto subFunction = options.routineSubFunction == 0x01
+                ? common::RoutineSubFunction::Start
+                : (options.routineSubFunction == 0x02
+                    ? common::RoutineSubFunction::Stop
+                    : common::RoutineSubFunction::RequestResults);
+            common::validateRoutineControlResponse(payload, subFunction, options.routineId);
         }
         catch (const std::exception&) {
             throw DiagError(ExitCode::ValidationError,

@@ -893,6 +893,7 @@ namespace {
         ecuInfo.sblInPBL = getFlag(node, "SBLInPBL");
         ecuInfo.swdlIssue = getFlag(node, "SwdlIssue");
         ecuInfo.masterEcu = getFlag(node, "MasterECU");
+        ecuInfo.gatewaySubnode = getFlag(node, "GatewaySubnode");
         return ecuInfo;
     }
 
@@ -931,6 +932,7 @@ namespace {
         ecuInfo.sblInPBL = getFlag(node, "sblInPbl");
         ecuInfo.swdlIssue = getFlag(node, "swdlIssue");
         ecuInfo.masterEcu = getFlag(node, "masterEcu");
+        ecuInfo.gatewaySubnode = getFlag(node, "gatewaySubnode");
         if (node["securityPin"].IsDefined()) {
             ecuInfo.securityPin = parseSecurityPin(node["securityPin"].as<std::string>());
         }

@@ -227,6 +227,7 @@ ecus:
     address: E0
     canId: 764
     name: FLR - Forward Looking Radar
+    gatewaySubnode: true
   ihu_sbl:
     address: 61
     canId: 784

@@ -22,6 +22,10 @@ struct ECUInfo {
     bool swdlIssue = false;
     // MasterECU: the CEM-like coordinator of the software-download session.
     bool masterEcu = false;
+    // The ECU sits behind a diagnostic gateway and needs a GatewayStateAccess (31 xx 03 00)
+    // routing step before it accepts Unlock/ActivateSBL - e.g. FLR (address E0) behind the
+    // FSM on the shared CAN id 764.
+    bool gatewaySubnode = false;
     // Publicly known SecurityAccess (0x27) PIN, 5 bytes big-endian as fed to authorize.
     // All zeros means "no known PIN" and callers fall back to the current behaviour.
     std::array<uint8_t, 5> securityPin{};

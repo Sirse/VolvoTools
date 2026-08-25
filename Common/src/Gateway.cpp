@@ -1,46 +1,78 @@
 #include "common/Gateway.hpp"
 
+#include "common/CommonData.hpp"
 #include "common/protocols/UDSService.hpp"
 
 #include <stdexcept>
 
 namespace common {
 
+namespace {
+
+uint8_t subFunctionByte(RoutineSubFunction subFunction)
+{
+    switch (subFunction) {
+    case RoutineSubFunction::Start:
+        return static_cast<uint8_t>(uds::RoutineControlSubFunction::StartRoutine);
+    case RoutineSubFunction::Stop:
+        return static_cast<uint8_t>(uds::RoutineControlSubFunction::StopRoutine);
+    case RoutineSubFunction::RequestResults:
+        return static_cast<uint8_t>(uds::RoutineControlSubFunction::RequestRoutineResults);
+    }
+    throw std::runtime_error("Unknown RoutineControl sub-function");
+}
+
+} // namespace
+
 bool resolveGatewayRoute(const ConfigurationInfo& configuration, uint32_t targetEcuId,
                          GatewayRoute& route)
 {
-    (void)targetEcuId;
-    // The gateway/sub-tester split is a P3-era feature. Configurations without an endpoint
-    // (P1/P2 and friends) have no gateway route at all.
-    if (configuration.gatewaySubTester.ecuAddress == 0 && configuration.gatewaySubTester.canId == 0) {
+    route = {};
+    const ECUInfo* target = nullptr;
+    for (const auto& bus : configuration.busInfo) {
+        for (const auto& ecu : bus.ecuInfo) {
+            if (ecu.ecuId == targetEcuId) {
+                target = &ecu;
+                break;
+            }
+        }
+        if (target != nullptr) {
+            break;
+        }
+    }
+    // Directly addressed ECUs (and unknown ids) need no routing step: the tester talks to
+    // them without a GatewayStateAccess preamble.
+    if (target == nullptr || !target->gatewaySubnode) {
         return false;
     }
-    route.endpoint = configuration.gatewaySubTester;
+    // The tester speaks on the target's shared diagnostic CAN id and names it by its
+    // diagnostic address in the GSA option record (e.g. FLR: CAN id 764, addr 0xE0).
+    route.endpoint.canId = target->canId;
+    route.endpoint.name = target->name;
+    route.subnodeAddress = target->ecuId;
     return true;
 }
 
-std::vector<uint8_t> sdaRoutineRequest(bool start, uint16_t routineId,
+std::vector<uint8_t> sdaRoutineRequest(RoutineSubFunction subFunction, uint16_t routineId,
                                        const std::vector<uint8_t>& optionBytes)
 {
     std::vector<uint8_t> request{
         static_cast<uint8_t>(uds::ServiceId::RoutineControl),
-        static_cast<uint8_t>(start ? uds::RoutineControlSubFunction::StartRoutine
-                                   : uds::RoutineControlSubFunction::StopRoutine),
+        subFunctionByte(subFunction),
         static_cast<uint8_t>(routineId >> 8),
         static_cast<uint8_t>(routineId)};
-    if (start) {
+    if (subFunction == RoutineSubFunction::Start) {
         request.insert(request.end(), optionBytes.cbegin(), optionBytes.cend());
     }
     return request;
 }
 
-void validateRoutineControlResponse(const std::vector<uint8_t>& payload, bool start,
-                                    uint16_t routineId)
+void validateRoutineControlResponse(const std::vector<uint8_t>& payload,
+                                    RoutineSubFunction subFunction, uint16_t routineId)
 {
     if (payload.size() < 4
         || payload[0] != static_cast<uint8_t>(uds::PositiveResponseId::RoutineControl)
-        || payload[1] != static_cast<uint8_t>(start ? uds::RoutineControlSubFunction::StartRoutine
-                                                    : uds::RoutineControlSubFunction::StopRoutine)
+        || payload[1] != subFunctionByte(subFunction)
         || payload[2] != static_cast<uint8_t>(routineId >> 8)
         || payload[3] != static_cast<uint8_t>(routineId)) {
         throw std::runtime_error("Unexpected RoutineControl response");

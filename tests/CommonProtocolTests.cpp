@@ -432,39 +432,66 @@ TEST(VbfHeader, KnownEntriesStillWinOverCatchAll)
 
 // ---- gateway route + GSA codec --------------------------------------------
 
-TEST(GatewayRoute, ResolvesFromConfiguration)
+TEST(GatewayRoute, ResolvesSubnodeTarget)
 {
     const auto configs = loadConfiguration(R"(
 Configuration:
-  - 
+  -
     Name: TEST
-    Gateway_SubTester:
-      CANIdentifier: 784
-      ECUAddress: 61
-      Name: ICM - Infotainment Control Module
     Bus:
-      - 
+      -
         BaudRate: 500
         CANIdBitSize: 11
         Name: CAN HS
         SWDLProtocol: 15765-2
+        Node:
+          -
+            Address: E0
+            CANIdentifier: 764
+            Name: FLR - Forward Looking Radar
+            GatewaySubnode: 1
 )");
     ASSERT_EQ(configs.size(), 1u);
     GatewayRoute route;
-    ASSERT_TRUE(resolveGatewayRoute(configs[0], 0x10, route));
-    EXPECT_EQ(route.endpoint.ecuAddress, 0x61u);
-    EXPECT_EQ(route.endpoint.canId, 0x784u);
+    ASSERT_TRUE(resolveGatewayRoute(configs[0], 0xE0, route));
+    // The tester speaks on the shared diagnostic CAN id and names the target address.
+    EXPECT_EQ(route.endpoint.canId, 0x764u);
+    EXPECT_EQ(route.subnodeAddress, 0xE0u);
 }
 
-// Configurations without a gateway endpoint (P1/P2 world) resolve to no route.
+TEST(GatewayRoute, DirectEcuMeansNoRoute)
+{
+    const auto configs = loadConfiguration(R"(
+Configuration:
+  -
+    Name: TEST
+    Bus:
+      -
+        BaudRate: 500
+        CANIdBitSize: 11
+        Name: CAN HS
+        SWDLProtocol: 15765-2
+        Node:
+          -
+            Address: 10
+            CANIdentifier: 7E0
+            Name: ECM
+)");
+    ASSERT_EQ(configs.size(), 1u);
+    GatewayRoute route;
+    // A directly addressed ECU needs no GatewayStateAccess preamble.
+    EXPECT_FALSE(resolveGatewayRoute(configs[0], 0x10, route));
+}
+
+// Configurations without any ECUs resolve to no route.
 TEST(GatewayRoute, AbsentEndpointMeansNoRoute)
 {
     const auto configs = loadConfiguration(R"(
 Configuration:
-  - 
+  -
     Name: TEST
     Bus:
-      - 
+      -
         BaudRate: 500
         CANIdBitSize: 11
         Name: CAN HS
@@ -474,29 +501,38 @@ Configuration:
     EXPECT_FALSE(resolveGatewayRoute(configs[0], 0x10, route));
 }
 
-// The GSA RID is only a hypothesis, so the codec builds 31 01/31 02 with the explicit id and
-// raw option bytes; it does not hardcode 0x0300.
-TEST(GsaCodec, BuildsStartAndStopRequests)
+// GSA frames per the confirmed SDA format: 31 <01|02|03> 03 00, start carries the
+// two-byte option record (targetAddr + stateByte).
+TEST(GsaCodec, BuildsStartStopAndResultsRequests)
 {
-    const auto start = sdaRoutineRequest(true, 0x0300, { 0x02, 0x01, 0x50 });
-    EXPECT_EQ(start, (std::vector<uint8_t>{ 0x31, 0x01, 0x03, 0x00, 0x02, 0x01, 0x50 }));
+    const auto start = sdaRoutineRequest(RoutineSubFunction::Start, kGsaRoutineId,
+                                         { 0xE0, 0x00 });
+    EXPECT_EQ(start, (std::vector<uint8_t>{ 0x31, 0x01, 0x03, 0x00, 0xE0, 0x00 }));
 
-    const auto stop = sdaRoutineRequest(false, 0x0300, {});
+    const auto stop = sdaRoutineRequest(RoutineSubFunction::Stop, kGsaRoutineId, {});
     EXPECT_EQ(stop, (std::vector<uint8_t>{ 0x31, 0x02, 0x03, 0x00 }));
+
+    const auto results = sdaRoutineRequest(RoutineSubFunction::RequestResults, kGsaRoutineId, {});
+    EXPECT_EQ(results, (std::vector<uint8_t>{ 0x31, 0x03, 0x03, 0x00 }));
 }
 
 TEST(GsaCodec, ValidatesPositiveResponse)
 {
     EXPECT_NO_THROW(validateRoutineControlResponse(
-        { 0x71, 0x01, 0x03, 0x00 }, true, 0x0300));
+        { 0x71, 0x01, 0x03, 0x00 }, RoutineSubFunction::Start, kGsaRoutineId));
     EXPECT_NO_THROW(validateRoutineControlResponse(
-        { 0x71, 0x02, 0x03, 0x00 }, false, 0x0300));
-    EXPECT_THROW(validateRoutineControlResponse({ 0x71, 0x02, 0x03, 0x00 }, true, 0x0300),
-                 std::exception);
-    EXPECT_THROW(validateRoutineControlResponse({ 0x71, 0x01, 0x03, 0x01 }, true, 0x0300),
-                 std::exception);
-    EXPECT_THROW(validateRoutineControlResponse({ 0x62, 0x01, 0x03, 0x00 }, true, 0x0300),
-                 std::exception);
+        { 0x71, 0x02, 0x03, 0x00 }, RoutineSubFunction::Stop, kGsaRoutineId));
+    EXPECT_NO_THROW(validateRoutineControlResponse(
+        { 0x71, 0x03, 0x03, 0x00 }, RoutineSubFunction::RequestResults, kGsaRoutineId));
+    EXPECT_THROW(validateRoutineControlResponse(
+        { 0x71, 0x02, 0x03, 0x00 }, RoutineSubFunction::Start, kGsaRoutineId),
+        std::exception);
+    EXPECT_THROW(validateRoutineControlResponse(
+        { 0x71, 0x01, 0x03, 0x01 }, RoutineSubFunction::Start, kGsaRoutineId),
+        std::exception);
+    EXPECT_THROW(validateRoutineControlResponse(
+        { 0x62, 0x01, 0x03, 0x00 }, RoutineSubFunction::Start, kGsaRoutineId),
+        std::exception);
 }
 
 TEST(GsaCodec, RoutineNames)
