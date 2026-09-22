@@ -6,6 +6,7 @@ enum class FlasherState {
     Initial,
     FallAsleep,
     EnterGateway,
+    Identify,
     Authorize,
     LoadBootloader,
     StartBootloader,

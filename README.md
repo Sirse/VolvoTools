@@ -11,7 +11,8 @@ J2534-адаптеры. Форк оригинального [prometey1982/VolvoT
 | **VolvoDiag** | диагностика UDS/OBD-II, сырой CAN, сценарии, реконструкция |
 | **VolvoLogger** | потоковое логирование параметров по динамическим DID |
 
-Утилиты работают с любыми J2534 DLL (PASS-THRU API) - тестировалось на DiCE, Mongoose JLR, Tactrix Openport
+Утилиты работают с любыми J2534 DLL (PASS-THRU API) — тестировалось на DiCE,
+Mongoose JLR и Tactrix Openport.
 
 ## Сборка
 
@@ -47,7 +48,8 @@ cmake --build build --config Release
 | `--debug` | подробный лог (пишется в `<утилита>.log`) |
 
 Важно: разрядность бинарника должна совпадать с разрядностью драйвера адаптера
-(x64-сборка не увидит 32-битный DLL Mongoose JLR, а x86 сборка не увидит 64-битный Tactrix Openport
+(x64-сборка не увидит 32-битный DLL Mongoose JLR, а x86-сборка не увидит
+64-битный Tactrix Openport).
 
 ---
 
@@ -63,12 +65,17 @@ VolvoFlasher flash -f p3 -e 0x10 -i firmware.vbf -s sbl.vbf --program-mode bench
 * `--program-mode vehicle|bench` — `vehicle` предварительно переводит автомобиль
   в функциональный programming mode через CEM; `bench` (по умолчанию) рассылает
   programming-session прелюдию.
-* `--attach-running-sbl` — прошить через уже загруженный RAM-SBL (без загрузки/старта).
+* `--attach-running-sbl` — прошить через уже загруженный RAM-SBL (без загрузки/старта
+  и повторного SecurityAccess: канонический SBL не реализует `0x27`). Подключённый
+  резидент считается принадлежащим вызывающей стороне: Flasher не сбрасывает его ни
+  после успеха, ни после ошибки, чтобы сохранить возможность повторной операции.
 * `--skip-fall-asleep` — пропустить broadcast-прелюдию (модуль уже поднят).
-* `--gateway-state <hex>` — байт состояния для GatewayStateAccess. **Экспериментально**:
-  формат кадра подтверждён, но `stateByte` не откалиброван (дефолт `0x00` — гипотеза).
-  Шаг выполняется только для целей, помеченных в конфигурации как субнода шлюза
-  (`gatewaySubnode`); в поставляемой конфигурации таких нет — до калибровки путь дремлет.
+* Для целей с `gatewaySubnode` (сейчас FLR `E0`) флешер автоматически переводит FSM
+  в programming session и открывает GatewayStateAccess запросом `31 01 03 00 00 E0`
+  перед SecurityAccess целевого APP/PBL. После запуска RAM-SBL `0x27` не повторяется.
+* Перед SecurityAccess флешер выводит доступную идентификацию ECU (serial, HW,
+  boot/software IDs, VIN и supplier/system data). В вывод попадают только ответившие
+  DID; неподдерживаемые молча пропускаются и не прерывают прошивку.
 
 **Прерывание.** До начала стирания Ctrl+C корректно останавливает процесс с полным
 teardown. После первой erase-операции прошивка **неотменяема** и доводится до конца:
@@ -177,7 +184,7 @@ VolvoDiag did scan -f p3 -e 0x10 --from D100 --to D1FF -o did_scan.csv
 ```
 VolvoDiag routine start -f p3 -e 0x10 --id 0301 --data "00001400" --yes
 VolvoDiag routine results -f p3 -e 0x10 --id 0301
-VolvoDiag routine routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
+VolvoDiag routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
 ```
 
 ### OBD-II
@@ -204,16 +211,15 @@ VolvoDiag routine routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
 Unlock/ActivateSBL только после перевода шлюза:
 
 ```
-VolvoDiag gateway-state -f p3 --gateway 764 --target E0 --state 00 --yes   # старт
+VolvoDiag gateway-state -f p3 --gateway 764 --target E0 --yes              # старт
 VolvoDiag gateway-state -f p3 --gateway 764 --stop  --yes                  # стоп
 VolvoDiag gateway-state -f p3 --gateway 764 --results --yes                # статус
 ```
 
-**Экспериментально**: RID зафиксирован (`0x0300`), но `stateByte` не откалиброван —
-дефолт `0x00` является гипотезой. Команда печатает сырой ответ и
-`routineStatusRecord` — это стенд для калибровки. Во флешере соответствующий шаг
-дремлет: он включается только флагом `gatewaySubnode` в конфигурации, которого в
-поставляемой конфигурации нет.
+Для Start команда сначала входит в programming session (`10 02`), затем кодирует адрес
+цели как big-endian `uint16`: FLR `E0` превращается в option-record `00 E0`. Команда
+печатает сырой ответ и `routineStatusRecord`. Во флешере тот же шаг включается только
+для ECU с флагом `gatewaySubnode` в конфигурации.
 
 ### recon-capture
 

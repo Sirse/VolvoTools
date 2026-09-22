@@ -10,13 +10,13 @@
 namespace common {
 
 // The route to a gateway sub-node target: the tester endpoint and the sub-node address
-// that goes into the GatewayStateAccess option record (31 01 03 00 <targetAddr>
-// <stateByte> - the layout is confirmed against the SDA binary, see
-// docs/GSA_IMPLEMENTATION_PLAN.md).
+// that goes into the GatewayStateAccess option record as a big-endian uint16
+// (31 01 03 00 <target_hi> <target_lo> - the layout is confirmed against the FSM binary, see
+// docs/adr/0001-capability-common-step-oneshot.md).
 struct GatewayRoute {
     GatewayEndpoint endpoint;
-    // targetAddr of the GatewayStateAccess option record: the diagnostic address of the
-    // ECU sitting behind the gateway (e.g. FLR = 0xE0 behind the FSM on CAN id 764).
+    // 16-bit target selector of the GatewayStateAccess option record. FLR is 0x00E0
+    // behind the FSM on CAN id 764 and must therefore be encoded as bytes 00 E0.
     uint32_t subnodeAddress = 0;
 };
 
@@ -29,7 +29,7 @@ enum class RoutineSubFunction {
 };
 
 // RID of the SDA GatewayStateAccess routine, confirmed against ProtocolHandlerSWDL15765
-// (see docs/GSA_IMPLEMENTATION_PLAN.md).
+// (see docs/adr/0001-capability-common-step-oneshot.md).
 constexpr uint16_t kGsaRoutineId = 0x0300;
 
 // Resolves the gateway route for a target ECU. Returns true only for ECUs marked as

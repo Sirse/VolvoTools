@@ -19,9 +19,6 @@ namespace flasher {
         const std::array<uint8_t, 5> pin;
         bool skipFallAsleep = false;
         bool attachRunningSbl = false;
-        // stateByte of the GatewayStateAccess option record; used only when the target is
-        // a configured gateway sub-node (see resolveGatewayRoute).
-        uint8_t gatewayStateByte = 0x00;
     };
 
     class UDSFlasher: public FlasherBase {

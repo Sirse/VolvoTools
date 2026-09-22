@@ -1,6 +1,8 @@
 #include "common/protocols/UDSDid.hpp"
 
 #include "common/Util.hpp"
+#include "common/protocols/UDSError.hpp"
+#include "common/protocols/UDSRequest.hpp"
 #include "common/protocols/UDSService.hpp"
 
 #include <iomanip>
@@ -123,6 +125,66 @@ DidResponse parseDidResponse(const std::vector<uint8_t>& response)
     }
     const uint16_t did = static_cast<uint16_t>((payload[1] << 8) | payload[2]);
     return {did, {payload.cbegin() + 3, payload.cend()}};
+}
+
+std::vector<IdentificationResult> readEcuIdentification(
+    const j2534::J2534Channel& channel, uint32_t canId, unsigned long timeoutMs)
+{
+    // Start with the exact SDA pre-SecurityAccess set, then add identifiers useful when
+    // matching a physical ECU to a VBF and preserving its original software identity.
+    struct RequestedDid { uint16_t did; const char* label; };
+    constexpr RequestedDid dids[]{
+        {0xF18C, "Serial"},
+        {0xF1B0, "HW"},
+        {0xF1AF, "Boot SW"},
+        {0xF180, "ECU SW"},
+        {0xF191, "HW (standard)"},
+        {0xF190, "VIN"},
+        {0xF187, "Spare part"},
+        {0xF194, "ECU SW (supplier)"},
+        {0xF195, "ECU SW version"},
+        {0xF18A, "Supplier"},
+        {0xF197, "System"},
+    };
+
+    std::vector<IdentificationResult> results;
+    results.reserve(std::size(dids));
+    for (const auto& requested : dids) {
+        const auto did = requested.did;
+        IdentificationResult item{did, requested.label, std::nullopt, {}};
+        try {
+            UDSRequest request{canId, {0x22, static_cast<uint8_t>(did >> 8),
+                                           static_cast<uint8_t>(did)}};
+            const auto parsed = parseDidResponse(request.process(channel, timeoutMs));
+            if (parsed.did != did) {
+                throw std::runtime_error("response DID mismatch");
+            }
+            item.value = decodeDidValue(parsed.did, parsed.data);
+        }
+        catch (const UDSError& ex) {
+            item.error = "NRC 0x" + formatHexBytesLower(
+                {static_cast<uint8_t>(ex.getErrorCode())});
+        }
+        catch (const std::exception& ex) {
+            item.error = ex.what();
+        }
+        results.push_back(std::move(item));
+    }
+    return results;
+}
+
+std::string formatIdentificationResult(const IdentificationResult& result)
+{
+    std::ostringstream output;
+    output << "  " << result.name << " (" << std::uppercase << std::hex
+           << std::setw(4) << std::setfill('0') << result.did << "): ";
+    if (result.value) {
+        output << *result.value;
+    }
+    else {
+        output << "unavailable (" << result.error << ')';
+    }
+    return output.str();
 }
 
 } // namespace common

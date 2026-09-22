@@ -504,6 +504,7 @@ Configuration:
             Address: E0
             CANIdentifier: 764
             Name: FLR - Forward Looking Radar
+            GatewaySubnode: 1
           - 
             Address: 15
             CANIdentifier: 764
@@ -1618,6 +1619,7 @@ Configuration:
             Address: E0
             CANIdentifier: 764
             Name: FLR - Forward Looking Radar
+            GatewaySubnode: 1
           - 
             Address: 15
             CANIdentifier: 764
@@ -1836,6 +1838,7 @@ Configuration:
             Address: E0
             CANIdentifier: 764
             Name: FLR - Forward Looking Radar
+            GatewaySubnode: 1
           - 
             Address: 15
             CANIdentifier: 764

@@ -137,6 +137,16 @@ TEST(Did, NameAndAsciiValue)
     EXPECT_EQ(decodeDidValue(0xF190, {'A', 'B', 'C'}), "ABC");
 }
 
+TEST(Did, FormatsIdentificationResult)
+{
+    EXPECT_EQ(formatIdentificationResult(
+        {0xF18C, "Serial", std::string{"112210103900"}, {}}),
+        "  Serial (F18C): 112210103900");
+    EXPECT_EQ(formatIdentificationResult(
+        {0xF1B0, "HW", std::nullopt, "NRC 0x31"}),
+        "  HW (F1B0): unavailable (NRC 0x31)");
+}
+
 // ---- bus configuration ----------------------------------------------------
 
 namespace {
@@ -501,13 +511,13 @@ Configuration:
     EXPECT_FALSE(resolveGatewayRoute(configs[0], 0x10, route));
 }
 
-// GSA frames per the confirmed SDA format: 31 <01|02|03> 03 00, start carries the
-// two-byte option record (targetAddr + stateByte).
+// GSA frames per the confirmed FSM format: 31 <01|02|03> 03 00. Start carries one
+// big-endian uint16 target selector, so FLR 0x00E0 is encoded as 00 E0.
 TEST(GsaCodec, BuildsStartStopAndResultsRequests)
 {
     const auto start = sdaRoutineRequest(RoutineSubFunction::Start, kGsaRoutineId,
-                                         { 0xE0, 0x00 });
-    EXPECT_EQ(start, (std::vector<uint8_t>{ 0x31, 0x01, 0x03, 0x00, 0xE0, 0x00 }));
+                                         { 0x00, 0xE0 });
+    EXPECT_EQ(start, (std::vector<uint8_t>{ 0x31, 0x01, 0x03, 0x00, 0x00, 0xE0 }));
 
     const auto stop = sdaRoutineRequest(RoutineSubFunction::Stop, kGsaRoutineId, {});
     EXPECT_EQ(stop, (std::vector<uint8_t>{ 0x31, 0x02, 0x03, 0x00 }));

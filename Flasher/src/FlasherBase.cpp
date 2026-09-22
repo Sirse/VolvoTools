@@ -189,6 +189,14 @@ void FlasherBase::setLastError(const std::string& error)
     _lastError = error;
 }
 
+void FlasherBase::emitInfo(const std::string& message)
+{
+    LOG(INFO) << message;
+    for (const auto& callback : getCallbacks()) {
+        callback->OnInfo(message);
+    }
+}
+
 
 std::vector<FlasherCallback *> FlasherBase::getCallbacks() const
 {

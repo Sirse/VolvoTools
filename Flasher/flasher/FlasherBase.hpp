@@ -58,6 +58,7 @@ protected:
     void incCurrentProgress(size_t delta);
     void setMaximumProgress(size_t maximumProgress);
     void setLastError(const std::string& error);
+    void emitInfo(const std::string& message);
 
 private:
     std::vector<FlasherCallback *> getCallbacks() const;

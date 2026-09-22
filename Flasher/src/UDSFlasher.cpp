@@ -6,6 +6,7 @@
 #include <common/CliSupport.hpp>
 #include <common/CommonData.hpp>
 #include <common/Gateway.hpp>
+#include <common/protocols/UDSDid.hpp>
 #include <common/protocols/UDSProtocolCommonSteps.hpp>
 #include <common/protocols/UDSRequest.hpp>
 #include <common/Util.hpp>
@@ -30,7 +31,8 @@ namespace flasher {
                        const std::function<void(size_t)>& progressUpdater,
                        const std::function<void(size_t)> progressSetter,
                        const std::function<size_t()> progressGetter,
-                       const std::function<void(const std::string&)>& errorUpdater)
+                       const std::function<void(const std::string&)>& errorUpdater,
+                       const std::function<void(const std::string&)>& infoUpdater)
             : _channels{ channels }
             , _flasherParameters{ flasherParameters }
             , _udsFlasherParameters{ udsFlasherParameters }
@@ -41,6 +43,7 @@ namespace flasher {
             , _progressSetter{ progressSetter }
             , _progressGetter{ progressGetter }
             , _errorUpdater{ errorUpdater }
+            , _infoUpdater{ infoUpdater }
         {
         }
 
@@ -86,10 +89,8 @@ namespace flasher {
         // GatewayStateAccess preamble: needed only when the target is a configured
         // gateway sub-node (e.g. FLR behind the FSM). Skipped for direct ECUs and for the
         // attach path (the SBL is already up, so routing is already in place).
-        // EXPERIMENTAL: frame format is confirmed, but stateByte is NOT calibrated - the default
-        // 0x00 is an unverified hypothesis. The step fires only for ECUs marked gatewaySubnode
-        // in the vehicle configuration; the shipped configuration marks none, so at runtime
-        // it stays dormant until a bench run calibrates it.
+        // The option record is one big-endian 16-bit target selector. For FLR the FSM accepts
+        // exactly 0x00E0, encoded as 00 E0. The step fires only for ECUs marked gatewaySubnode.
         //
         // GSA teardown is deliberately not sent: the SDA 4.7.0.2 log shows it does not stop
         // routines mid-flow, and there is no calibration for a stop here either. Revisit if
@@ -97,7 +98,6 @@ namespace flasher {
         void enterGateway()
         {
             _stateUpdater(FlasherState::EnterGateway);
-            LOG(WARNING) << "EXPERIMENTAL GatewayStateAccess: stateByte is uncalibrated";
             if (_udsFlasherParameters.attachRunningSbl) {
                 LOG(INFO) << "Attach mode: gateway already routed, skipping GatewayStateAccess";
                 return;
@@ -111,15 +111,15 @@ namespace flasher {
             auto& channel{ common::getChannelByEcuId(_flasherParameters.carPlatform, _flasherParameters.ecuId, _channels) };
             const auto request = common::sdaRoutineRequest(common::RoutineSubFunction::Start,
                 common::kGsaRoutineId,
-                { static_cast<uint8_t>(route.subnodeAddress & 0xFF), _udsFlasherParameters.gatewayStateByte });
+                { static_cast<uint8_t>((route.subnodeAddress >> 8) & 0xFF),
+                  static_cast<uint8_t>(route.subnodeAddress & 0xFF) });
             try {
                 common::UDSRequest udsRequest{ route.endpoint.canId, request };
                 const auto payload = common::udsPayload(udsRequest.process(channel));
                 common::validateRoutineControlResponse(payload, common::RoutineSubFunction::Start,
                     common::kGsaRoutineId);
-                LOG(INFO) << "GatewayStateAccess ok, targetAddr=0x" << std::hex
-                    << static_cast<unsigned>(route.subnodeAddress) << " stateByte=0x"
-                    << static_cast<unsigned>(_udsFlasherParameters.gatewayStateByte);
+                LOG(INFO) << "GatewayStateAccess ok, targetSelector=0x" << std::hex
+                    << static_cast<unsigned>(route.subnodeAddress);
             }
             catch (const std::exception& ex) {
                 setFailed("GatewayStateAccess failed: " + std::string(ex.what()));
@@ -166,10 +166,10 @@ namespace flasher {
         {
             _stateUpdater(FlasherState::StartBootloader);
             if (_udsFlasherParameters.attachRunningSbl) {
-                auto& channel{ common::getChannelByEcuId(_flasherParameters.carPlatform, _flasherParameters.ecuId, _channels) };
-                if (!authorizeRunningSbl(channel)) {
-                    setFailed("SBL attach authorization failed");
-                }
+                // The canonical resident inherits the authorization established against
+                // APP/PBL and deliberately has no 0x27 handler. It is already running, so
+                // continue directly with the download services.
+                LOG(INFO) << "Attach mode: running SBL needs no SecurityAccess";
             }
             else if (_flasherParameters.sblProvider) {
                 const auto bootloader{ _flasherParameters.sblProvider->getSBL(
@@ -179,9 +179,31 @@ namespace flasher {
                     setFailed("Bootloader starting failed");
                     return;
                 }
-                if (!authorizeRunningSbl(channel)) {
-                    setFailed("SBL post-start authorization failed");
+                // SecurityAccess was completed against APP/PBL before the SBL was loaded.
+                // Do not repeat 0x27 after ActivateSBL: the canonical resident does not
+                // implement that service and answers NRC 0x11 by design.
+            }
+        }
+
+        void identify()
+        {
+            _stateUpdater(FlasherState::Identify);
+            if (_udsFlasherParameters.attachRunningSbl) {
+                LOG(INFO) << "Attach mode: skipping APP/PBL identification";
+                return;
+            }
+            auto& channel{ common::getChannelByEcuId(_flasherParameters.carPlatform,
+                _flasherParameters.ecuId, _channels) };
+            bool printedHeader = false;
+            for (const auto& item : common::readEcuIdentification(channel, _canId)) {
+                if (!item.value) {
+                    continue;
                 }
+                if (!printedHeader) {
+                    _infoUpdater("ECU identification:");
+                    printedHeader = true;
+                }
+                _infoUpdater(common::formatIdentificationResult(item));
             }
         }
 
@@ -251,6 +273,12 @@ namespace flasher {
         void wakeUp()
         {
             _stateUpdater(FlasherState::WakeUp);
+            if (_udsFlasherParameters.attachRunningSbl) {
+                // The resident belongs to the caller. A functional reset here would destroy
+                // it on both the success and failure paths and make a retry impossible.
+                LOG(INFO) << "Attach mode: preserving caller-owned running SBL, skipping ECUReset";
+                return;
+            }
             common::UDSProtocolCommonSteps::broadcastEcuReset(_channels);
         }
 
@@ -279,11 +307,6 @@ namespace flasher {
         }
 
     private:
-        bool authorizeRunningSbl(const j2534::J2534Channel& channel)
-        {
-            return common::UDSProtocolCommonSteps::authorizeWithRetry(channel, _canId, _udsFlasherParameters.pin);
-        }
-
         void setFailed(const std::string& message)
         {
             _isFailed = true;
@@ -305,6 +328,7 @@ namespace flasher {
         const std::function<void(size_t)> _progressSetter;
         const std::function<size_t()> _progressGetter;
         const std::function<void(const std::string&)> _errorUpdater;
+        const std::function<void(const std::string&)> _infoUpdater;
     };
 
 using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
@@ -314,6 +338,7 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
             struct FallAsleep,
             struct KeepAlive,
             struct EnterGateway,
+            struct Identify,
             struct Authorize,
             struct LoadBootloader,
             struct StartBootloader,
@@ -353,7 +378,8 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
             auto plan = control.plan();
             plan.change<FallAsleep, KeepAlive>();
             plan.change<KeepAlive, EnterGateway>();
-            plan.change<EnterGateway, Authorize>();
+            plan.change<EnterGateway, Identify>();
+            plan.change<Identify, Authorize>();
             plan.change<Authorize, LoadBootloader>();
             plan.change<LoadBootloader, StartBootloader>();
             plan.change<StartBootloader, WriteFlash>();
@@ -395,6 +421,13 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
         void enter(PlanControl& control)
         {
             control.context().authorize();
+        }
+    };
+
+    struct Identify : public BaseState {
+        void enter(PlanControl& control)
+        {
+            control.context().identify();
         }
     };
 
@@ -506,6 +539,9 @@ using M = hfsm2::MachineT<hfsm2::Config::ContextT<UDSFlasherImpl&>>;
             },
             [this](const std::string& error) {
                 setLastError(error);
+            },
+            [this](const std::string& info) {
+                emitInfo(info);
             });
 
         LOG(INFO) << "UDSFlasher calculating maximum progress";

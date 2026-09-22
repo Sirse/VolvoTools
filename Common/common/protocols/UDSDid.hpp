@@ -5,6 +5,10 @@
 #include <string>
 #include <vector>
 
+namespace j2534 {
+class J2534Channel;
+}
+
 namespace common {
 
 enum class DidFormat {
@@ -39,5 +43,21 @@ struct DidResponse {
 // Parses a ReadDataByIdentifier (0x22) positive response frame: payload is
 // 62 <did_hi> <did_lo> <data...>. Throws std::runtime_error on malformed input.
 DidResponse parseDidResponse(const std::vector<uint8_t>& response);
+
+struct IdentificationResult {
+    uint16_t did;
+    std::string name;
+    std::optional<std::string> value;
+    std::string error;
+};
+
+// Reads useful identity DIDs one-by-one. An unsupported DID, NRC or timeout is returned as
+// an item error and never aborts the batch; this probe is informational and must not prevent
+// an otherwise valid flash/read operation.
+std::vector<IdentificationResult> readEcuIdentification(
+    const j2534::J2534Channel& channel, uint32_t canId, unsigned long timeoutMs = 1000);
+
+// Formats one result as "  Serial (F18C): value" or an unavailable diagnostic.
+std::string formatIdentificationResult(const IdentificationResult& result);
 
 } // namespace common

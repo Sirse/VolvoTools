@@ -478,26 +478,16 @@ void runIdent(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& o
     const auto canId = ecuCanId(options.carPlatform, options.ecuId);
     applyUdsPrelude(*j2534, *channel, options, canId);
 
-    const std::vector<uint16_t> identDids{
-        0xF190, // VIN
-        0xF18C, // ECU serial number
-        0xF191, // ECU hardware number
-        0xF194, // ECU software number
-        0xF195, // ECU software version
-        0xF18A, // System supplier id
-        0xF197, // System name
-    };
-    for (const auto did : identDids) {
-        const auto request = readDidRequest(did);
-        try {
-            const auto response = processUds(*channel, canId, request);
-            const auto decoded = parseDidResponse(response);
-            output.line(didName(decoded.did) + " (" + hexNumber(decoded.did, 4) + "): "
-                        + decodeDidValue(decoded.did, decoded.data));
+    bool printedHeader = false;
+    for (const auto& item : common::readEcuIdentification(*channel, canId)) {
+        if (!item.value) {
+            continue;
         }
-        catch (const std::exception& ex) {
-            output.line(didName(did) + " (" + hexNumber(did, 4) + "): " + ex.what());
+        if (!printedHeader) {
+            output.line("ECU identification:");
+            printedHeader = true;
         }
+        output.line(common::formatIdentificationResult(item));
     }
 }
 
@@ -1015,18 +1005,28 @@ void runGatewayState(const std::vector<j2534::DeviceInfo>& devices, const RunOpt
 
     std::vector<uint8_t> optionRecord;
     if (subFunction == common::RoutineSubFunction::Start) {
-        optionRecord = {options.gatewayTargetAddress, options.gatewayStateByte};
+        // FSM interprets the option record as one big-endian uint16. FLR address E0 is
+        // therefore encoded as selector 0x00E0, not E0 00.
+        optionRecord = {0x00, options.gatewayTargetAddress};
     }
     const auto request = common::sdaRoutineRequest(subFunction, common::kGsaRoutineId, optionRecord);
 
     LOG(INFO) << "gateway-state " << label << " device=" << device.deviceName
               << " canId=0x" << std::hex << options.gatewayCanId
-              << " targetAddr=0x" << static_cast<unsigned>(options.gatewayTargetAddress)
-              << " stateByte=0x" << static_cast<unsigned>(options.gatewayStateByte);
+              << " targetSelector=0x" << static_cast<unsigned>(options.gatewayTargetAddress);
     std::cout << "GatewayStateAccess " << label << ": CAN id 0x" << std::hex
-              << options.gatewayCanId << ", targetAddr=0x"
-              << static_cast<unsigned>(options.gatewayTargetAddress) << ", stateByte=0x"
-              << static_cast<unsigned>(options.gatewayStateByte) << std::endl;
+              << options.gatewayCanId;
+    if (subFunction == common::RoutineSubFunction::Start) {
+        std::cout << ", targetSelector=0x" << static_cast<unsigned>(options.gatewayTargetAddress);
+    }
+    std::cout << std::endl;
+
+    if (subFunction == common::RoutineSubFunction::Start) {
+        // GSA is an APP routine and requires the FSM to be in programming session first.
+        const auto sessionPayload = udsPayload(processUds(*channel, options.gatewayCanId,
+            {0x10, 0x02}, options.timeoutMs));
+        ensurePayloadPrefix(sessionPayload, {0x50, 0x02});
+    }
 
     const auto payload = udsPayload(processUds(*channel, options.gatewayCanId, request,
                                                options.timeoutMs));

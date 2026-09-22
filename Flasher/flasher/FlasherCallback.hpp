@@ -15,6 +15,9 @@ public:
   virtual void OnProgress(std::chrono::milliseconds timePoint,
                                size_t currentValue, size_t maxValue) = 0;
   virtual void OnState(FlasherState state) = 0;
+  // Informational output generated during a run (for example ECU identification).
+  // Default no-op preserves compatibility with non-console clients.
+  virtual void OnInfo(const std::string& /*message*/) {}
 };
 
 } // namespace flasher

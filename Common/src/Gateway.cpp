@@ -46,7 +46,8 @@ bool resolveGatewayRoute(const ConfigurationInfo& configuration, uint32_t target
         return false;
     }
     // The tester speaks on the target's shared diagnostic CAN id and names it by its
-    // diagnostic address in the GSA option record (e.g. FLR: CAN id 764, addr 0xE0).
+    // diagnostic address as a 16-bit big-endian selector in the GSA option record
+    // (e.g. FLR: CAN id 764, selector 0x00E0).
     route.endpoint.canId = target->canId;
     route.endpoint.name = target->name;
     route.subnodeAddress = target->ecuId;

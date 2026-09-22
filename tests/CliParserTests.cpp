@@ -393,11 +393,10 @@ TEST(Cli, GatewayStateParsesAndRequiresYes)
 {
     RunOptions o;
     ASSERT_TRUE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
-        "--target", "E0", "--state", "03", "--yes"}, o));
+        "--target", "E0", "--yes"}, o));
     EXPECT_EQ(o.command, Command::GatewayState);
     EXPECT_EQ(o.gatewayCanId, 0x764u);
     EXPECT_EQ(o.gatewayTargetAddress, 0xE0);
-    EXPECT_EQ(o.gatewayStateByte, 0x03);
     EXPECT_FALSE(o.gatewayStop);
     EXPECT_FALSE(o.gatewayResults);
 
@@ -414,8 +413,17 @@ TEST(Cli, GatewayStateStopAndResultsAreExclusive)
         "--target", "E0", "--stop", "--results", "--yes"}, o));
 
     ASSERT_TRUE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
-        "--target", "15", "--stop", "--yes"}, o));
+        "--stop", "--yes"}, o));
     EXPECT_TRUE(o.gatewayStop);
+
+    RunOptions results;
+    ASSERT_TRUE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--results", "--yes"}, results));
+    EXPECT_TRUE(results.gatewayResults);
+
+    RunOptions startWithoutTarget;
+    EXPECT_FALSE(parse({"gateway-state", "-f", "P3", "--gateway", "764",
+        "--yes"}, startWithoutTarget));
 }
 
 TEST(Cli, ProbeUsesOutputForCsv)

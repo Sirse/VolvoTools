@@ -1,7 +1,9 @@
 #include "flasher/UDSReader.hpp"
 
 #include <common/CommonData.hpp>
+#include <common/Gateway.hpp>
 #include <common/Util.hpp>
+#include <common/protocols/UDSDid.hpp>
 #include <common/protocols/UDSProtocolCommonSteps.hpp>
 #include <common/protocols/UDSRequest.hpp>
 
@@ -110,6 +112,41 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
         else {
             common::UDSProtocolCommonSteps::keepAlive(channel);
 
+            setCurrentState(FlasherState::EnterGateway);
+            common::GatewayRoute route;
+            const auto& configuration = common::getConfigurationInfoByCarPlatform(
+                getFlasherParameters().carPlatform);
+            if (common::resolveGatewayRoute(configuration, getFlasherParameters().ecuId, route)) {
+                const auto request = common::sdaRoutineRequest(common::RoutineSubFunction::Start,
+                    common::kGsaRoutineId,
+                    { static_cast<uint8_t>((route.subnodeAddress >> 8) & 0xFF),
+                      static_cast<uint8_t>(route.subnodeAddress & 0xFF) });
+                try {
+                    common::UDSRequest udsRequest{ route.endpoint.canId, request };
+                    const auto payload = common::udsPayload(udsRequest.process(channel));
+                    common::validateRoutineControlResponse(payload,
+                        common::RoutineSubFunction::Start, common::kGsaRoutineId);
+                    LOG(INFO) << "GatewayStateAccess ok, targetSelector=0x" << std::hex
+                        << static_cast<unsigned>(route.subnodeAddress);
+                }
+                catch (const std::exception& ex) {
+                    setFailure("GatewayStateAccess failed: " + std::string(ex.what()), errorUpdater);
+                }
+            }
+
+            setCurrentState(FlasherState::Identify);
+            bool printedIdentificationHeader = false;
+            for (const auto& item : common::readEcuIdentification(channel, canId)) {
+                if (!item.value) {
+                    continue;
+                }
+                if (!printedIdentificationHeader) {
+                    emitInfo("ECU identification:");
+                    printedIdentificationHeader = true;
+                }
+                emitInfo(common::formatIdentificationResult(item));
+            }
+
             setCurrentState(FlasherState::Authorize);
             try {
                 common::UDSRequest programmingSession{ canId, { 0x10, 0x02 } };
@@ -152,7 +189,12 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
         }
 
         setCurrentState(FlasherState::WakeUp);
-        common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+        if (_udsReaderParameters.attachRunningSbl) {
+            LOG(INFO) << "Attach mode: preserving caller-owned running SBL, skipping ECUReset";
+        }
+        else {
+            common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+        }
         setCurrentState(FlasherState::Done);
     }
     catch (const std::exception& ex) {
@@ -162,7 +204,12 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
         LOG(WARNING) << "UDSReader failed after SBL workflow";
         if (getCurrentState() != FlasherState::WakeUp) {
             setCurrentState(FlasherState::WakeUp);
-            common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+            if (_udsReaderParameters.attachRunningSbl) {
+                LOG(INFO) << "Attach mode failure: preserving caller-owned running SBL, skipping ECUReset";
+            }
+            else {
+                common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+            }
         }
         setCurrentState(FlasherState::Error);
         throw;
@@ -174,7 +221,12 @@ void UDSReader::startImpl(std::vector<std::unique_ptr<j2534::J2534Channel>>& cha
         LOG(WARNING) << "UDSReader failed after SBL workflow";
         if (getCurrentState() != FlasherState::WakeUp) {
             setCurrentState(FlasherState::WakeUp);
-            common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+            if (_udsReaderParameters.attachRunningSbl) {
+                LOG(INFO) << "Attach mode failure: preserving caller-owned running SBL, skipping ECUReset";
+            }
+            else {
+                common::UDSProtocolCommonSteps::broadcastEcuReset(channels);
+            }
         }
         setCurrentState(FlasherState::Error);
         throw;

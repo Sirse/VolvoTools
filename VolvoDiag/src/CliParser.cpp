@@ -607,17 +607,14 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
 
     argparse::ArgumentParser gatewayStateCommand("gateway-state");
     gatewayStateCommand.add_description(
-        "EXPERIMENTAL GatewayStateAccess (31 xx 03 00): route the diagnostic gateway to a "
-        "sub-node ECU (e.g. FLR behind FSM on CAN id 764). RID 0x0300 is fixed; start carries "
-        "targetAddr + stateByte. Prints the raw response for calibration - stateByte is NOT "
-        "calibrated yet, 0x00 is a guess.");
+        "GatewayStateAccess (31 xx 03 00): route the diagnostic gateway to a sub-node ECU "
+        "(e.g. FLR behind FSM on CAN id 764). Start enters programming session and carries "
+        "the target as a big-endian 16-bit selector (FLR E0 becomes 00 E0).");
     addCommonConnectionArguments(gatewayStateCommand);
     gatewayStateCommand.add_argument("--gateway").required()
         .help("Gateway CAN request id (hex), e.g. 764");
-    gatewayStateCommand.add_argument("--target").required()
+    gatewayStateCommand.add_argument("--target")
         .help("Target ECU diagnostic address for the option record (hex), e.g. E0");
-    gatewayStateCommand.add_argument("--state").default_value(std::string{"00"})
-        .help("Gateway state byte of the option record (hex)");
     gatewayStateCommand.add_argument("--stop").default_value(false).implicit_value(true).nargs(0)
         .help("Send stop (31 02) instead of start");
     gatewayStateCommand.add_argument("--results").default_value(false).implicit_value(true).nargs(0)
@@ -1141,20 +1138,20 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             readCommonConnectionArguments(gatewayStateCommand, options);
             options.gatewayCanId = parseHexId(gatewayStateCommand.get<std::string>("--gateway"));
             ensureCanIdFits(options.gatewayCanId, "--gateway");
-            const auto target = parseHexId(gatewayStateCommand.get<std::string>("--target"));
-            if (target > 0xFF) {
-                throw std::runtime_error("--target must fit in one byte");
-            }
-            options.gatewayTargetAddress = static_cast<uint8_t>(target);
-            const auto state = parseHexId(gatewayStateCommand.get<std::string>("--state"));
-            if (state > 0xFF) {
-                throw std::runtime_error("--state must fit in one byte");
-            }
-            options.gatewayStateByte = static_cast<uint8_t>(state);
             options.gatewayStop = gatewayStateCommand.get<bool>("--stop");
             options.gatewayResults = gatewayStateCommand.get<bool>("--results");
             if (options.gatewayStop && options.gatewayResults) {
                 throw std::runtime_error("--stop and --results are mutually exclusive");
+            }
+            if (!options.gatewayStop && !options.gatewayResults) {
+                if (!gatewayStateCommand.is_used("--target")) {
+                    throw std::runtime_error("gateway-state start requires --target");
+                }
+                const auto target = parseHexId(gatewayStateCommand.get<std::string>("--target"));
+                if (target > 0xFF) {
+                    throw std::runtime_error("--target must fit in one byte");
+                }
+                options.gatewayTargetAddress = static_cast<uint8_t>(target);
             }
             options.timeoutMs = gatewayStateCommand.get<size_t>("--timeout-ms");
             // The GSA start changes the gateway routing state: never run it implicitly.

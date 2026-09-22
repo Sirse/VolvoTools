@@ -98,7 +98,6 @@ struct RunOptions {
     // gateway-state command
     uint32_t gatewayCanId{0x764};
     uint8_t gatewayTargetAddress{0xE0};
-    uint8_t gatewayStateByte{0x00};
     bool gatewayStop{false};
     bool gatewayResults{false};
     uint32_t wakeCanId{0x7DF};
