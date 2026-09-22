@@ -130,7 +130,10 @@ void writeFrame(std::ostream& output, std::chrono::milliseconds elapsed, const P
         }
         output << std::setw(2) << static_cast<unsigned>(msg.Data[i]);
     }
-    output << std::dec << std::setfill(' ') << std::endl;
+    // The J2534 message timestamp is the adapter's own microsecond clock, taken when the
+    // frame crossed the interface. It is the only mark in this row that is free of host
+    // scheduling jitter, so timing arguments must be made from it, not from time_ms.
+    output << std::dec << std::setfill(' ') << ',' << msg.Timestamp << std::endl;
 }
 
 std::vector<std::string> splitCsvLine(const std::string& line)

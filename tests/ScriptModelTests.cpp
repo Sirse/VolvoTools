@@ -209,6 +209,13 @@ name = "expected-timeout"
 uds = "22 F1 91"
 [steps.expect]
 timeout = true
+[[steps]]
+name = "watch"
+poll = "22 DF 01"
+count = 40
+interval_ms = 25
+[steps.expect]
+positive = true
 )");
 
     std::ostringstream serialized;
@@ -234,6 +241,8 @@ timeout = true
         EXPECT_EQ(restored.steps[i].dids, original.steps[i].dids);
         EXPECT_EQ(restored.steps[i].sessionType, original.steps[i].sessionType);
         EXPECT_EQ(restored.steps[i].delayMs, original.steps[i].delayMs);
+        EXPECT_EQ(restored.steps[i].pollCount, original.steps[i].pollCount);
+        EXPECT_EQ(restored.steps[i].pollIntervalMs, original.steps[i].pollIntervalMs);
         EXPECT_EQ(restored.steps[i].suppressResponse, original.steps[i].suppressResponse);
         EXPECT_EQ(restored.steps[i].expectPositive, original.steps[i].expectPositive);
         EXPECT_EQ(restored.steps[i].expectedPrefix, original.steps[i].expectedPrefix);
@@ -339,6 +348,67 @@ TEST(ScriptModel, DestructiveServiceClassification)
     EXPECT_FALSE(isDestructiveUdsService({0x10, 0x03}));
     EXPECT_FALSE(isDestructiveUdsService({0x3E, 0x00}));
     EXPECT_FALSE(isDestructiveUdsService({0x27, 0x01}));
+}
+
+TEST(ScriptModel, ParsesPollStep)
+{
+    const auto scenario = load("poll", R"(
+version = 1
+steps = [{ name = "watch", poll = "22 DF 01", count = 8, interval_ms = 20 }]
+)");
+    ASSERT_EQ(scenario.steps.size(), 1u);
+    const auto& step = scenario.steps.front();
+    EXPECT_EQ(step.kind, volvodiag::ScriptStep::Kind::Poll);
+    EXPECT_EQ(step.request, (std::vector<uint8_t>{0x22, 0xDF, 0x01}));
+    EXPECT_EQ(step.pollCount, 8u);
+    EXPECT_EQ(step.pollIntervalMs, 20u);
+}
+
+TEST(ScriptModel, PollDefaultsToBackToBackSampling)
+{
+    const auto scenario = load("poll_defaults", R"(
+version = 1
+steps = [{ poll = "22 DF 01", count = 3 }]
+)");
+    EXPECT_EQ(scenario.steps.front().pollIntervalMs, 0u);
+}
+
+TEST(ScriptModel, RejectsInvalidPollSteps)
+{
+    // count is mandatory and must sample at least once.
+    EXPECT_THROW(load("poll_no_count", R"(
+version = 1
+steps = [{ poll = "22 DF 01" }]
+)"), std::exception);
+    EXPECT_THROW(load("poll_zero_count", R"(
+version = 1
+steps = [{ poll = "22 DF 01", count = 0 }]
+)"), std::exception);
+    // Pacing fields belong to poll only.
+    EXPECT_THROW(load("poll_count_on_uds", R"(
+version = 1
+steps = [{ uds = "22 DF 01", count = 4 }]
+)"), std::exception);
+    EXPECT_THROW(load("poll_interval_on_delay", R"(
+version = 1
+steps = [{ delay_ms = 10, interval_ms = 5 }]
+)"), std::exception);
+    // One operation per step still holds.
+    EXPECT_THROW(load("poll_and_uds", R"(
+version = 1
+steps = [{ uds = "3E 80", poll = "22 DF 01", count = 2 }]
+)"), std::exception);
+}
+
+TEST(ScriptModel, DestructivePollStepsRequireConfirmation)
+{
+    // A poll that hammers a routine is exactly as persistent as a single one.
+    const auto scenario = load("destructive_poll", R"(
+version = 1
+steps = [{ name = "spin", poll = "31 01 03 01", count = 5 }]
+)");
+    EXPECT_NO_THROW(volvodiag::ensureDestructiveStepsConfirmed(scenario, true));
+    EXPECT_THROW(volvodiag::ensureDestructiveStepsConfirmed(scenario, false), volvodiag::DiagError);
 }
 
 TEST(ScriptModel, DestructiveStepsRequireConfirmation)

@@ -7,6 +7,7 @@
 #include "UdsCommands.hpp"
 
 #include <common/Util.hpp>
+#include <common/protocols/UDSError.hpp>
 #include <common/protocols/UDSRequest.hpp>
 #include <common/protocols/UDSProtocolCommonSteps.hpp>
 #include <common/J2534ChannelProvider.hpp>
@@ -145,7 +146,8 @@ ScriptStep parseStep(const toml::node& node, size_t index)
     const auto* table = node.as_table();
     if (!table) schemaError("steps[" + std::to_string(index) + "]", "must be a table");
     const auto path = "steps[" + std::to_string(index) + "]";
-    rejectUnknown(*table, path, {"name", "uds", "did_read", "session", "tester_present", "delay_ms", "expect"});
+    rejectUnknown(*table, path, {"name", "uds", "did_read", "session", "tester_present", "delay_ms",
+                                "poll", "count", "interval_ms", "expect"});
     ScriptStep step;
     step.name = table->contains("name") ? requiredString(*table, "name", path) : path;
     size_t kinds = 0;
@@ -184,10 +186,22 @@ ScriptStep parseStep(const toml::node& node, size_t index)
         step.delayMs = optionalSize(*table, "delay_ms", 0, path);
         ++kinds;
     }
+    if (table->contains("poll")) {
+        step.kind = ScriptStep::Kind::Poll;
+        step.request = parseBytes(requiredString(*table, "poll", path), path + ".poll");
+        step.pollCount = optionalSize(*table, "count", 0, path);
+        if (step.pollCount == 0) schemaError(path, "poll requires count >= 1");
+        step.pollIntervalMs = optionalSize(*table, "interval_ms", 0, path);
+        ++kinds;
+    }
     if (kinds != 1) schemaError(path, "exactly one step operation is required");
+    if (step.kind != ScriptStep::Kind::Poll
+        && (table->contains("count") || table->contains("interval_ms"))) {
+        schemaError(path, "count/interval_ms are only supported for poll steps");
+    }
     if (const auto* expect = table->get("expect")) {
-        if (step.kind != ScriptStep::Kind::Uds) {
-            schemaError(path, "expect is only supported for uds steps");
+        if (step.kind != ScriptStep::Kind::Uds && step.kind != ScriptStep::Kind::Poll) {
+            schemaError(path, "expect is only supported for uds and poll steps");
         }
         const auto* expectTable = expect->as_table();
         if (!expectTable) schemaError(path + ".expect", "must be a table");
@@ -293,8 +307,13 @@ toml::table resolvedScenarioTable(const ScriptScenario& scenario)
         case ScriptStep::Kind::Delay:
             item.insert("delay_ms", static_cast<int64_t>(step.delayMs));
             break;
+        case ScriptStep::Kind::Poll:
+            item.insert("poll", common::formatHexBytesLower(step.request));
+            item.insert("count", static_cast<int64_t>(step.pollCount));
+            item.insert("interval_ms", static_cast<int64_t>(step.pollIntervalMs));
+            break;
         }
-        if (step.kind == ScriptStep::Kind::Uds
+        if ((step.kind == ScriptStep::Kind::Uds || step.kind == ScriptStep::Kind::Poll)
             && (step.expectPositive || !step.expectedPrefix.empty()
                 || step.expectNrc || step.expectTimeout)) {
             toml::table expect;
@@ -312,6 +331,56 @@ toml::table resolvedScenarioTable(const ScriptScenario& scenario)
     }
     root.insert("steps", std::move(steps));
     return root;
+}
+
+// Outcome of one poll attempt. A poll step samples an ECU while it is busy, so a timeout
+// or an NRC is an observation to record, not a scenario failure - only a TX/transport error
+// propagates and aborts. `expect` is applied per attempt purely as a classifier.
+struct PollAttempt {
+    std::string outcome; // ok | mismatch | nrc | timeout
+    std::string payload;
+    std::string message;
+};
+
+PollAttempt runPollAttempt(const j2534::J2534Channel& channel, uint32_t canId,
+                           const ScriptStep& step, size_t timeoutMs)
+{
+    PollAttempt attempt;
+    try {
+        const auto payload = udsPayload(processUds(channel, canId, step.request, timeoutMs));
+        attempt.payload = common::formatHexBytesLower(payload);
+        attempt.outcome = "ok";
+        if (step.expectTimeout) {
+            attempt.outcome = "mismatch";
+            attempt.message = "expected no response, got one";
+        }
+        else if (step.expectNrc) {
+            attempt.outcome = "mismatch";
+            attempt.message = "expected NRC " + hexNumber(*step.expectNrc, 2)
+                + ", got a positive response";
+        }
+        else if (!step.expectedPrefix.empty()
+                 && (payload.size() < step.expectedPrefix.size()
+                     || !std::equal(step.expectedPrefix.cbegin(), step.expectedPrefix.cend(),
+                                    payload.cbegin()))) {
+            attempt.outcome = "mismatch";
+            attempt.message = "expected prefix " + common::formatHexBytesLower(step.expectedPrefix);
+        }
+        else if (step.expectPositive && (payload.empty() || payload[0] == 0x7F)) {
+            attempt.outcome = "mismatch";
+            attempt.message = "expected a positive response";
+        }
+    }
+    catch (const common::UDSRequestRxTimeout& ex) {
+        attempt.outcome = step.expectTimeout ? "ok" : "timeout";
+        attempt.message = ex.what();
+    }
+    catch (const common::UDSError& ex) {
+        attempt.payload = common::formatHexBytesLower(ex.negativeResponse());
+        attempt.outcome = (step.expectNrc && *step.expectNrc == ex.getErrorCode()) ? "ok" : "nrc";
+        attempt.message = "NRC " + hexNumber(ex.getErrorCode(), 2) + " (" + ex.what() + ")";
+    }
+    return attempt;
 }
 
 void writeSummary(std::ostream& output, const ScriptScenario& scenario,
@@ -359,7 +428,8 @@ void ensureDestructiveStepsConfirmed(const ScriptScenario& scenario, bool confir
     }
     for (size_t i = 0; i < scenario.steps.size(); ++i) {
         const auto& step = scenario.steps[i];
-        if (step.kind != ScriptStep::Kind::Uds || !isDestructiveUdsService(step.request)) {
+        if ((step.kind != ScriptStep::Kind::Uds && step.kind != ScriptStep::Kind::Poll)
+            || !isDestructiveUdsService(step.request)) {
             continue;
         }
         throw DiagError(ExitCode::UsageError,
@@ -473,7 +543,12 @@ void runScriptScenario(const std::vector<j2534::DeviceInfo>& devices, const RunO
         steps << "step,name,outcome,message\n";
         auto didOutput = openArtifact(outputDir / "did.csv", "scenario DID output");
         didOutput << "step,did,response\n";
-        if (!steps || !didOutput) throw std::runtime_error("Failed to initialize scenario CSV artifacts");
+        // One row per poll attempt, with scenario-relative microsecond marks taken around the
+        // request itself. This is the execution oracle: the verdict is read off the samples,
+        // not inferred from "no exception was thrown".
+        auto pollOutput = openArtifact(outputDir / "poll.csv", "scenario poll output");
+        pollOutput << "step,name,attempt,t_start_us,t_end_us,outcome,response,message\n";
+        if (!steps || !didOutput || !pollOutput) throw std::runtime_error("Failed to initialize scenario CSV artifacts");
         const auto device = common::selectSingleDevice(devices, options.deviceName);
         if (scenario.wake) {
             auto wakeOptions = options;
@@ -535,6 +610,7 @@ void runScriptScenario(const std::vector<j2534::DeviceInfo>& devices, const RunO
         for (const auto& step : scenario.steps) {
             currentStep = completed + 1;
             if (stopRequested.load()) throw std::runtime_error("Scenario interrupted");
+            std::string pollSummary;
             try {
                 serviceTesterPresentIfDue();
                 if (step.kind == ScriptStep::Kind::Delay) {
@@ -561,6 +637,50 @@ void runScriptScenario(const std::vector<j2534::DeviceInfo>& devices, const RunO
                     if (step.suppressResponse) sendUdsNoWait(*channel, canId, {0x3E, 0x80}, scenario.timeoutMs);
                     else ensurePayloadPrefix(udsPayload(processUds(*channel, canId,
                         {0x3E, 0x00}, scenario.timeoutMs)), {0x7E, 0x00});
+                } else if (step.kind == ScriptStep::Kind::Poll) {
+                    // Tight polling deliberately skips the TesterPresent servicing done by the
+                    // other branches: the poll traffic is itself the keep-alive, and injecting a
+                    // 0x3E between samples would distort the timing the step exists to measure.
+                    size_t ok = 0;
+                    size_t nrc = 0;
+                    size_t timedOut = 0;
+                    size_t mismatched = 0;
+                    const auto pollStart = std::chrono::steady_clock::now();
+                    const auto toUs = [&started](std::chrono::steady_clock::time_point point) {
+                        return std::chrono::duration_cast<std::chrono::microseconds>(point - started).count();
+                    };
+                    for (size_t attempt = 0; attempt < step.pollCount; ++attempt) {
+                        if (stopRequested.load()) throw std::runtime_error("Scenario interrupted");
+                        const auto attemptStart = std::chrono::steady_clock::now();
+                        const auto result = runPollAttempt(*channel, canId, step, scenario.timeoutMs);
+                        const auto attemptEnd = std::chrono::steady_clock::now();
+                        if (result.outcome == "ok") ++ok;
+                        else if (result.outcome == "nrc") ++nrc;
+                        else if (result.outcome == "timeout") ++timedOut;
+                        else ++mismatched;
+                        pollOutput << currentStep << ',' << csvEscape(step.name) << ','
+                                   << attempt + 1 << ',' << toUs(attemptStart) << ','
+                                   << toUs(attemptEnd) << ',' << result.outcome << ','
+                                   << csvEscape(result.payload) << ','
+                                   << csvEscape(result.message) << '\n';
+                        if (!pollOutput) throw std::runtime_error("Failed to write scenario poll output");
+                        // Pace against the step start, not against the previous attempt, so one slow
+                        // sample does not push the whole series off its sampling grid.
+                        if (step.pollIntervalMs > 0 && attempt + 1 < step.pollCount) {
+                            const auto due = pollStart
+                                + std::chrono::milliseconds(step.pollIntervalMs * (attempt + 1));
+                            for (auto now = std::chrono::steady_clock::now(); now < due;
+                                 now = std::chrono::steady_clock::now()) {
+                                if (stopRequested.load()) throw std::runtime_error("Scenario interrupted");
+                                std::this_thread::sleep_for(std::min(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(due - now),
+                                    std::chrono::milliseconds(5)));
+                            }
+                        }
+                    }
+                    pollSummary = std::to_string(step.pollCount) + " attempts: " + std::to_string(ok)
+                        + " ok, " + std::to_string(nrc) + " nrc, " + std::to_string(timedOut)
+                        + " timeout, " + std::to_string(mismatched) + " mismatch";
                 } else {
                     for (const auto did : step.dids) {
                         serviceTesterPresentIfDue();
@@ -574,7 +694,7 @@ void runScriptScenario(const std::vector<j2534::DeviceInfo>& devices, const RunO
                     }
                 }
                 ++completed;
-                steps << completed << ',' << csvEscape(step.name) << ",ok,\n";
+                steps << completed << ',' << csvEscape(step.name) << ",ok," << csvEscape(pollSummary) << '\n';
                 if (!steps) throw std::runtime_error("Failed to write scenario step log");
             }
             catch (const std::exception& ex) {

@@ -386,7 +386,7 @@ void runCanRequest(const std::vector<j2534::DeviceInfo>& devices, const RunOptio
         std::cerr << message << std::endl;
     }
 
-    output.line("time_ms,can_id,dlc,data");
+    output.line("time_ms,can_id,dlc,data,hw_time_us");
 
     channel->clearRx();
     const auto status = channel->writeMsg(frame, static_cast<unsigned long>(options.timeoutMs));
@@ -649,7 +649,7 @@ void runMonitor(const std::vector<j2534::DeviceInfo>& devices, const RunOptions&
     const bool recording = !options.baselineOutPath.empty();
     std::set<std::string> recorded;
 
-    output.line("time_ms,can_id,dlc,data");
+    output.line("time_ms,can_id,dlc,data,hw_time_us");
     const auto start = std::chrono::steady_clock::now();
     size_t matchedCount = 0;
     const auto deadline = options.monitorDurationMs > 0

@@ -53,7 +53,8 @@ std::string formatBytes(const std::vector<uint8_t>& bytes);
 // Escapes CSV fields when needed.
 std::string csvEscape(const std::string& value);
 
-// Writes one CAN frame as a "time_ms,can_id,dlc,data" CSV row.
+// Writes one CAN frame as a "time_ms,can_id,dlc,data,hw_time_us" CSV row. hw_time_us is the
+// J2534 adapter's own timestamp for the frame; time_ms is host-relative and coarser.
 void writeFrame(std::ostream& output, std::chrono::milliseconds elapsed, const PASSTHRU_MSG& msg);
 
 // Splits a CSV line into trimmed cells.

@@ -15,11 +15,15 @@ namespace volvodiag {
 
 struct ScriptStep {
     std::string name;
-    enum class Kind { Uds, DidRead, Session, TesterPresent, Delay } kind{Kind::Uds};
+    enum class Kind { Uds, DidRead, Session, TesterPresent, Delay, Poll } kind{Kind::Uds};
     std::vector<uint8_t> request;
     std::vector<uint16_t> dids;
     uint8_t sessionType{0x01};
     size_t delayMs{0};
+    // Poll steps repeat `request` pollCount times, pollIntervalMs apart. Every attempt is
+    // classified and logged on its own row; none of the outcomes aborts the scenario.
+    size_t pollCount{0};
+    size_t pollIntervalMs{0};
     bool suppressResponse{false};
     bool expectPositive{false};
     std::vector<uint8_t> expectedPrefix;

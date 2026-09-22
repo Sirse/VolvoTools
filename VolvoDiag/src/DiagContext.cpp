@@ -303,7 +303,9 @@ std::vector<ReplayFrame> readReplayFrames(const std::string& path)
         if (lineNumber == 1 && !cells.empty() && common::toLower(cells[0]) == "time_ms") {
             continue;
         }
-        if (cells.size() != 4) {
+        // Only the first four columns are replayed; monitor output carries a trailing
+        // hw_time_us column that is an observation, not something to transmit.
+        if (cells.size() < 4) {
             throw std::runtime_error("Invalid replay CSV line " + std::to_string(lineNumber)
                 + ": expected time_ms,can_id,dlc,data");
         }

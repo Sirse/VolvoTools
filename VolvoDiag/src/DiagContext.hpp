@@ -67,7 +67,8 @@ std::vector<uint8_t> processUdsExpecting(const j2534::J2534Channel& channel, uin
 // Returns the selected ECU or all configured UDS ECUs.
 std::vector<common::ECUInfo> getSelectedUdsEcus(const RunOptions& options);
 
-// Reads raw CAN frames from a monitor-format CSV (time_ms,can_id,dlc,data).
+// Reads raw CAN frames from a monitor-format CSV (time_ms,can_id,dlc,data); trailing
+// columns such as hw_time_us are ignored.
 std::vector<ReplayFrame> readReplayFrames(const std::string& path);
 
 // Enables UDS tracing; an empty path disables it.
