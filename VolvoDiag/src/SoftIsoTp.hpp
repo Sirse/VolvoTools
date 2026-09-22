@@ -30,6 +30,12 @@ public:
     std::vector<uint8_t> receiveResponse(size_t timeoutMs);
     std::vector<SoftIsoTpRawFrame> takeNonIsoTpFrames();
 
+    // Unconditional raw tap: when set, EVERY frame read on the shared channel is
+    // appended here BEFORE any id/ISO-TP filtering. Used to prove capture
+    // completeness across a trigger (no frame is silently dropped). Not cleared by
+    // sendRequest, so it spans the whole request/response exchange.
+    void setRawTap(std::vector<SoftIsoTpRawFrame>* tap) { _rawTap = tap; }
+
 private:
     j2534::J2534Channel& _raw;
     uint32_t _txId;
@@ -37,6 +43,7 @@ private:
     SoftIsoTpOptions _options;
     std::deque<std::vector<uint8_t>> _rxFrames;
     std::vector<SoftIsoTpRawFrame> _nonIsoTpFrames;
+    std::vector<SoftIsoTpRawFrame>* _rawTap{nullptr};
 };
 
 } // namespace volvodiag

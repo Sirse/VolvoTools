@@ -5,11 +5,13 @@
 #include "SoftIsoTp.hpp"
 
 #include <common/Util.hpp>
+#include <common/protocols/UDSProtocolCommonSteps.hpp>
 #include <j2534/J2534.hpp>
 #include <j2534/J2534Channel.hpp>
 #include <easylogging++.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -221,6 +223,32 @@ void runReconCapture(const std::vector<j2534::DeviceInfo>& devices, const RunOpt
         iso.sendRequest(request, options.timeoutMs);
         return iso.receiveResponse(options.timeoutMs);
     };
+    // SecurityAccess (optional): recon opens its own raw channel, so the unlock
+    // must run in THIS process/channel before staging. Reuses the shared CGS key.
+    if (!options.preludeSecurityKey.empty()) {
+        if (options.preludeSessionType != 0) {
+            try { udsRequest({0x10, options.preludeSessionType}); }
+            catch (const std::exception&) { /* suppress-positive session: timeout expected */ }
+        }
+        raw->clearRx();
+        const auto seedResp = udsRequest({0x27, 0x01});
+        if (seedResp.size() < 5 || seedResp[0] != 0x67)
+            throw std::runtime_error("recon SecurityAccess seed: " + common::toHexString(seedResp));
+        std::array<uint8_t, 5> pin{options.preludeSecurityKey[0], options.preludeSecurityKey[1],
+            options.preludeSecurityKey[2], options.preludeSecurityKey[3], options.preludeSecurityKey[4]};
+        const auto n = seedResp.size();
+        std::array<uint8_t, 3> seed{seedResp[n - 3], seedResp[n - 2], seedResp[n - 1]};
+        if (seed[0] == 0 && seed[1] == 0 && seed[2] == 0) {
+            LOG(INFO) << "recon SecurityAccess: zero seed, already unlocked";
+        } else {
+            const auto key = common::UDSProtocolCommonSteps::generateSecurityKey(pin, seed);
+            expectPrefix(udsRequest({0x27, 0x02, static_cast<uint8_t>((key >> 16) & 0xFF),
+                static_cast<uint8_t>((key >> 8) & 0xFF), static_cast<uint8_t>(key & 0xFF)}),
+                {0x67, 0x02}, "recon SecurityAccess key");
+            LOG(INFO) << "recon SecurityAccess unlocked";
+        }
+    }
+
     if (options.reconSmokeOnly) {
         expectPrefix(udsRequest(options.reconHealthSessionRequest),
             options.reconHealthSessionExpect, "ISO-TP smoke health session");
@@ -260,11 +288,37 @@ void runReconCapture(const std::vector<j2534::DeviceInfo>& devices, const RunOpt
             frames.push_back({timeMs, id, std::move(data)});
         }
     };
+    // Debug sink: EVERY frame seen in the window, regardless of id/marker filter.
+    // Decisive for "did the stub run at all": an unsolicited frame on ANY id proves
+    // execution even if our id/marker guess is wrong. Written to <out>.all.csv.
+    std::vector<ReconFrame> allFrames;
+    const auto appendAll = [&](uint64_t timeMs, uint32_t id, const std::vector<uint8_t>& data) {
+        allFrames.push_back({timeMs, id, data});
+    };
+
+    // Frame-loss proof: tap EVERY raw frame on the shared read path from BEFORE the
+    // 0301 trigger is sent, through the ISO-TP FF/FC/CF exchange and the wait for the
+    // 71 ACK, before any id/ISO-TP filtering. If a self-ack is emitted during the
+    // trigger handler, it lands here even if it would be filtered elsewhere.
+    std::vector<SoftIsoTpRawFrame> triggerTap;
+    iso.setRawTap(&triggerTap);
     expectPrefix(udsRequest(trigger), {0x71, 0x01}, "RoutineControl");
+    iso.setRawTap(nullptr);
+    {
+        std::ofstream rawCsv(options.reconOutputPath + ".raw.csv");
+        if (rawCsv) {
+            rawCsv << "drv_ts,can_id,dlc,data\n";
+            for (const auto& f : triggerTap)
+                rawCsv << f.driverTimestamp << "," << hexNumber(f.canId, 3) << "," << f.data.size()
+                       << "," << csvEscape(formatBytes(f.data)) << "\n";
+        }
+        LOG(INFO) << "recon trigger-window raw tap: " << triggerTap.size() << " frames";
+    }
 
     // The stub may emit A4 frames before its positive 71 response. SoftIsoTp
     // preserves those non-ISO-TP frames while waiting for the UDS response.
     for (auto& rawFrame : iso.takeNonIsoTpFrames()) {
+        appendAll(rawFrame.driverTimestamp / 1000, rawFrame.canId, rawFrame.data);
         appendFrame(rawFrame.driverTimestamp / 1000, rawFrame.canId, std::move(rawFrame.data));
     }
 
@@ -277,8 +331,19 @@ void runReconCapture(const std::vector<j2534::DeviceInfo>& devices, const RunOpt
             if (msg.DataSize < 4) continue;
             const auto id = common::canIdFromFrame(msg);
             auto data = payload(msg);
+            appendAll(static_cast<uint64_t>(elapsed), id, data);
             appendFrame(static_cast<uint64_t>(elapsed), id, std::move(data));
         }
+    }
+    {
+        std::ofstream allCsv(options.reconOutputPath + ".all.csv");
+        if (allCsv) {
+            allCsv << "time_ms,can_id,dlc,data\n";
+            for (const auto& f : allFrames)
+                allCsv << f.timeMs << "," << hexNumber(f.canId, 3) << "," << f.data.size()
+                       << "," << csvEscape(formatBytes(f.data)) << "\n";
+        }
+        LOG(INFO) << "recon debug: captured " << allFrames.size() << " total frames in window";
     }
     manifest.frameCount = frames.size();
     std::filesystem::path outputPath(options.reconOutputPath);

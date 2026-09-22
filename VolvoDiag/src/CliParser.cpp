@@ -826,6 +826,10 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     reconCaptureCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000}).help("UDS timeout");
     reconCaptureCommand.add_argument("--smoke-only").default_value(false).implicit_value(true).nargs(0)
         .help("Open one raw channel and run only the configured ISO-TP health-session probe");
+    reconCaptureCommand.add_argument("--security").default_value(std::string{})
+        .help("5-byte PIN to unlock SecurityAccess level 1 (27 01/02) before staging the stub");
+    reconCaptureCommand.add_argument("--unlock-session").default_value(std::string{"82"})
+        .help("DiagnosticSessionControl sub-function (hex) sent before 27 unlock; suppress-positive timeout is tolerated");
 
     argparse::ArgumentParser dtcCommand("dtc");
     dtcCommand.add_description("Read or clear diagnostic trouble codes");
@@ -1387,6 +1391,16 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             options.reconHealthDidExpect = common::parseHexBytes(reconCaptureCommand.get<std::string>("--health-did-expect"));
             options.timeoutMs = reconCaptureCommand.get<size_t>("--timeout-ms");
             options.reconSmokeOnly = reconCaptureCommand.get<bool>("--smoke-only");
+            const auto reconSecurity = reconCaptureCommand.get<std::string>("--security");
+            if (!reconSecurity.empty()) {
+                options.preludeSecurityKey = common::parseHexBytes(reconSecurity);
+                if (options.preludeSecurityKey.size() != 5)
+                    throw std::runtime_error("recon-capture --security must contain exactly 5 bytes");
+                const auto sess = common::parseHexBytes(reconCaptureCommand.get<std::string>("--unlock-session"));
+                if (sess.size() != 1)
+                    throw std::runtime_error("recon-capture --unlock-session must be a single hex byte");
+                options.preludeSessionType = sess[0];
+            }
             if (options.reconCaptureCount == 0 || options.reconCaptureTimeoutMs == 0)
                 throw std::runtime_error("recon capture count and timeout must be greater than zero");
             return true;

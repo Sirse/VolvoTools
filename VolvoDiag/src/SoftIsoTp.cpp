@@ -58,7 +58,8 @@ unsigned long remainingMs(std::chrono::steady_clock::time_point deadline)
 std::vector<uint8_t> readMatching(j2534::J2534Channel& raw, uint32_t rxId,
                                   std::chrono::steady_clock::time_point deadline,
                                   std::deque<std::vector<uint8_t>>& pending,
-                                  std::vector<SoftIsoTpRawFrame>& nonIsoTpFrames)
+                                  std::vector<SoftIsoTpRawFrame>& nonIsoTpFrames,
+                                  std::vector<SoftIsoTpRawFrame>* rawTap)
 {
     constexpr unsigned long kReadSliceMs = 5;
     while (remainingMs(deadline) != 0) {
@@ -77,6 +78,8 @@ std::vector<uint8_t> readMatching(j2534::J2534Channel& raw, uint32_t rxId,
             if (message.DataSize < 4) continue;
             const auto canId = common::canIdFromFrame(message);
             auto data = frameData(message);
+            // Unconditional raw tap BEFORE any filtering (capture-completeness proof).
+            if (rawTap != nullptr) rawTap->push_back({canId, message.Timestamp, data});
             if (canId != rxId) {
                 if (!data.empty() && (data[0] >> 4) > 3)
                     nonIsoTpFrames.push_back({canId, message.Timestamp, std::move(data)});
@@ -160,11 +163,11 @@ void SoftIsoTp::sendRequest(const std::vector<uint8_t>& payload, size_t timeoutM
     first.insert(first.end(), payload.begin(), payload.begin() + 6);
     sendFrame(_raw, _txId, first, _options.padding, _options.padToEight, timeoutMs);
     auto readFlowControl = [&]() {
-        auto frame = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames);
+        auto frame = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames, _rawTap);
         while (isResponsePending(frame)) {
             LOG(DEBUG) << "SoftIsoTp ignoring responsePending while waiting for Flow Control";
             deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-            frame = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames);
+            frame = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames, _rawTap);
         }
         return frame;
     };
@@ -216,7 +219,7 @@ std::vector<uint8_t> SoftIsoTp::receiveResponse(size_t timeoutMs)
     auto deadline = std::chrono::steady_clock::now() + initial;
     unsigned pendingCount = 0;
     for (;;) {
-        const auto first = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames);
+        const auto first = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames, _rawTap);
         const auto type = first[0] >> 4;
         if (type == 0) {
             const auto length = first[0] & 0x0F;
@@ -241,7 +244,7 @@ std::vector<uint8_t> SoftIsoTp::receiveResponse(size_t timeoutMs)
             _options.padding, _options.padToEight, timeoutMs);
         uint8_t sequence = 1;
         while (result.size() < length) {
-            const auto next = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames);
+            const auto next = readMatching(_raw, _rxId, deadline, _rxFrames, _nonIsoTpFrames, _rawTap);
             if ((next[0] >> 4) != 2 || (next[0] & 0x0F) != sequence)
                 throw std::runtime_error("ISO-TP Consecutive Frame sequence mismatch");
             result.insert(result.end(), next.begin() + 1, next.end());
