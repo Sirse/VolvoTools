@@ -250,4 +250,11 @@ std::vector<uint8_t> UDSRequest::process(const j2534::J2534Channel& channel,
     return result;
 }
 
+std::vector<uint8_t> UDSRequest::process(const j2534::J2534Channel& channel,
+                                         std::initializer_list<uint8_t> checkData,
+                                         size_t retryCount, size_t timeout, size_t pendingTimeout)
+{
+    return process(channel, std::vector<uint8_t>{checkData}, retryCount, timeout, pendingTimeout);
+}
+
 } // namespace common

@@ -345,13 +345,31 @@ namespace common {
             UDSRequest requestDownloadRequest{ canId, { 0x34, 0x00, 0x44,
                 (startAddr >> 24) & 0xFF, (startAddr >> 16) & 0xFF, (startAddr >> 8) & 0xFF, startAddr & 0xFF,
                 (dataSize >> 24) & 0xFF, (dataSize >> 16) & 0xFF, (dataSize >> 8) & 0xFF, dataSize & 0xFF } };
-            const auto downloadResponse{ requestDownloadRequest.process(channel, { 0x20 }, 10) };
+            // process() with a checkData argument returns the payload *after* the stripped
+            // prefix: 4 bytes of CAN id, the 0x74 response SID and the 0x20 lengthFormatIdentifier.
+            // What is left is maxNumberOfBlockLength, so a healthy PBL answer of 74 20 0F FE
+            // arrives here as { 0x0F, 0xFE }. Both failure branches below print that stripped
+            // payload, otherwise a bad block length is indistinguishable from a bad strip offset.
+            // Written inline as process(channel, { 0x20 }, 10) this call used to bind to
+            // process(channel, timeout, pendingTimeout) instead: a single-element braced list
+            // converts to size_t by a standard conversion, which outranks the user-defined
+            // conversion to std::vector<uint8_t>. It returned a raw, unstripped frame whose
+            // first two bytes are the CAN id - parsed as a block length of 0 - and quietly
+            // replaced the timeouts with 32 ms / 10 ms. UDSRequest now has an initializer_list
+            // overload that captures the braced form, and the check bytes are named here so the
+            // intent does not depend on overload ranking at all.
+            const std::vector<uint8_t> lengthFormatCheck{ 0x20 };
+            const auto downloadResponse{ requestDownloadRequest.process(channel, lengthFormatCheck, 10) };
             if (downloadResponse.size() < 2) {
+                LOG(ERROR) << "RequestDownload response too short for a 2-byte max block length: "
+                           << "strippedPayload=" << toHexString(downloadResponse)
+                           << " (expected the 2 bytes following 74 20)";
                 return false;
             }
             const uint32_t maxNumberOfBlockLength = encodeBigEndian(downloadResponse[0], downloadResponse[1]);
             if (maxNumberOfBlockLength <= 2) {
-                LOG(ERROR) << "RequestDownload invalid max block size: 0x" << std::hex << maxNumberOfBlockLength;
+                LOG(ERROR) << "RequestDownload invalid max block size: 0x" << std::hex << maxNumberOfBlockLength
+                           << " strippedPayload=" << toHexString(downloadResponse);
                 return false;
             }
             const size_t maxSizeToTransfer = maxNumberOfBlockLength - 2;

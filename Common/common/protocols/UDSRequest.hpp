@@ -4,6 +4,7 @@
 
 #include "j2534/J2534Channel.hpp"
 
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -47,6 +48,18 @@ public:
     std::vector<uint8_t> process(const j2534::J2534Channel& channel, size_t timeout = 1000,
                                  size_t pendingTimeout = kResponsePendingTimeout);
     std::vector<uint8_t> process(const j2534::J2534Channel& channel, const std::vector<uint8_t>& checkData,
+                                 size_t retryCount = 1, size_t timeout = 1000,
+                                 size_t pendingTimeout = kResponsePendingTimeout);
+
+    // Guards the braced-argument trap. Without this overload, process(channel, { 0x20 }, 10)
+    // resolves to the timeout overload above: converting a single-element braced list to size_t
+    // is a standard conversion and beats the user-defined conversion to std::vector<uint8_t>,
+    // so the call silently read a raw, unstripped frame with a 32 ms timeout and a 10 ms
+    // response-pending budget instead of checking the response prefix. A list-initialization
+    // sequence that targets std::initializer_list wins over one that does not, so declaring
+    // this pulls every braced call back onto the check-data path below, which it forwards to.
+    std::vector<uint8_t> process(const j2534::J2534Channel& channel,
+                                 std::initializer_list<uint8_t> checkData,
                                  size_t retryCount = 1, size_t timeout = 1000,
                                  size_t pendingTimeout = kResponsePendingTimeout);
 
