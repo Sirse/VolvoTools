@@ -5,6 +5,7 @@
 #include <common/protocols/UDSError.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -52,8 +53,134 @@ std::string csvEscape(const std::string& value)
     return result;
 }
 
+namespace {
+bool gJsonOutput = false;
+}
+
+void setJsonOutput(bool enabled)
+{
+    gJsonOutput = enabled;
+}
+
+bool jsonOutput()
+{
+    return gJsonOutput;
+}
+
+std::string jsonQuote(const std::string& value)
+{
+    std::string result{"\""};
+    for (const auto ch : value) {
+        switch (ch) {
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
+        case '\n': result += "\\n"; break;
+        case '\r': result += "\\r"; break;
+        case '\t': result += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                std::ostringstream escaped;
+                escaped << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                        << static_cast<unsigned>(static_cast<unsigned char>(ch));
+                result += escaped.str();
+            } else {
+                result.push_back(ch);
+            }
+        }
+    }
+    result.push_back('"');
+    return result;
+}
+
+void JsonLine::key(const std::string& name)
+{
+    if (!_body.empty()) {
+        _body.push_back(',');
+    }
+    _body += jsonQuote(name);
+    _body.push_back(':');
+}
+
+JsonLine& JsonLine::str(const std::string& name, const std::string& value)
+{
+    key(name);
+    _body += jsonQuote(value);
+    return *this;
+}
+
+JsonLine& JsonLine::num(const std::string& name, double value)
+{
+    key(name);
+    // JSON has no NaN/Infinity (a conversion can divide by zero): emit null instead.
+    if (!std::isfinite(value)) {
+        _body += "null";
+        return *this;
+    }
+    // Shortest faithful form: no fixed rounding, so a 0.0001-scaled value survives.
+    std::ostringstream out;
+    out << std::setprecision(15) << value;
+    _body += out.str();
+    return *this;
+}
+
+JsonLine& JsonLine::integer(const std::string& name, int64_t value)
+{
+    key(name);
+    _body += std::to_string(value);
+    return *this;
+}
+
+JsonLine& JsonLine::uinteger(const std::string& name, uint64_t value)
+{
+    key(name);
+    _body += std::to_string(value);
+    return *this;
+}
+
+JsonLine& JsonLine::boolean(const std::string& name, bool value)
+{
+    key(name);
+    _body += value ? "true" : "false";
+    return *this;
+}
+
+JsonLine& JsonLine::null(const std::string& name)
+{
+    key(name);
+    _body += "null";
+    return *this;
+}
+
+JsonLine& JsonLine::raw(const std::string& name, const std::string& json)
+{
+    key(name);
+    _body += json;
+    return *this;
+}
+
+void JsonLine::print() const
+{
+    std::cout << text() << std::endl;
+}
+
 void printResultLine(const ResultLine& line)
 {
+    if (gJsonOutput) {
+        JsonLine json;
+        json.str("type", "result").boolean("ok", line.ok).str("command", line.command);
+        if (!line.ecu.empty()) json.str("ecu", line.ecu);
+        json.str("tx", formatBytes(line.request));
+        if (line.nrc) {
+            json.str("nrc", hexNumber(*line.nrc, 2));
+        } else {
+            json.str("rx", formatBytes(line.response));
+        }
+        if (line.rxCanId) json.str("rx_can_id", formatCanId(*line.rxCanId));
+        if (!line.detail.empty()) json.str("detail", line.detail);
+        json.num("ms", line.durationMs);
+        json.print();
+        return;
+    }
     std::ostringstream out;
     out << (line.ok ? "OK  " : "FAIL") << ' ' << line.command;
     if (!line.ecu.empty()) {
@@ -75,6 +202,9 @@ void printResultLine(const ResultLine& line)
             out << "  " << line.detail;
         }
     }
+    if (line.rxCanId) {
+        out << "  rx_can_id=" << formatCanId(*line.rxCanId);
+    }
     out << "  (" << std::fixed << std::setprecision(1) << line.durationMs << " ms)";
     std::cout << out.str() << std::endl;
 }
@@ -82,7 +212,8 @@ void printResultLine(const ResultLine& line)
 void runReported(const std::string& command, const std::string& ecuLabel,
                  const std::vector<uint8_t>& request,
                  const std::function<std::vector<uint8_t>()>& action,
-                 const std::function<std::string(const std::vector<uint8_t>&)>& describe)
+                 const std::function<std::string(const std::vector<uint8_t>&)>& describe,
+                 const std::optional<uint32_t>* rxCanId)
 {
     const auto start = std::chrono::steady_clock::now();
     const auto elapsedMs = [&]() {
@@ -95,6 +226,9 @@ void runReported(const std::string& command, const std::string& ecuLabel,
     line.request = request;
     try {
         line.response = action();
+        if (rxCanId) {
+            line.rxCanId = *rxCanId;
+        }
         if (describe) {
             line.detail = describe(line.response);
         }
@@ -122,6 +256,14 @@ void runReported(const std::string& command, const std::string& ecuLabel,
 void writeFrame(std::ostream& output, std::chrono::milliseconds elapsed, const PASSTHRU_MSG& msg)
 {
     const auto canId = common::canIdFromFrame(msg);
+    if (gJsonOutput) {
+        std::vector<uint8_t> data(msg.Data + 4, msg.Data + msg.DataSize);
+        output << JsonLine().str("type", "frame").integer("t_ms", elapsed.count())
+                      .str("can_id", formatCanId(canId)).integer("dlc", static_cast<int64_t>(data.size()))
+                      .str("data", formatBytes(data)).integer("hw_time_us", msg.Timestamp).text()
+               << std::endl;
+        return;
+    }
     output << elapsed.count() << ",0x" << std::hex << canId << std::dec << "," << (msg.DataSize - 4) << ",";
     output << std::hex << std::setfill('0');
     for (size_t i = 4; i < msg.DataSize; ++i) {

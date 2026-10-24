@@ -1,6 +1,7 @@
 #include "CliParser.hpp"
 
 #include "DiagContext.hpp"
+#include "TxEngine.hpp"
 
 #include <common/Util.hpp>
 
@@ -337,6 +338,40 @@ void readDtcReadOnlyArguments(const argparse::ArgumentParser& command, RunOption
     readUdsPreludeArguments(command, options);
 }
 
+void loadDidIdsFromFile(const std::string& path, std::vector<uint16_t>& didIds);
+
+void addDidDefsArgument(argparse::ArgumentParser& command)
+{
+    command.add_argument("--defs").append()
+        .help("DID definitions JSON file or directory, repeatable (default: VOLVODIAG_DIDS, ';'-separated)");
+}
+
+void readDidDefsArgument(const argparse::ArgumentParser& command, RunOptions& options)
+{
+    if (command.is_used("--defs")) {
+        options.didDefsPaths = command.get<std::vector<std::string>>("--defs");
+    }
+}
+
+void readDidIdArguments(const argparse::ArgumentParser& command, RunOptions& options)
+{
+    if (command.is_used("--id")) {
+        for (const auto& id : command.get<std::vector<std::string>>("--id")) {
+            const auto value = parseHexId(id);
+            if (value > 0xFFFF) {
+                throw std::runtime_error("DID must fit in two bytes: " + id);
+            }
+            options.didIds.push_back(static_cast<uint16_t>(value));
+        }
+    }
+    if (command.is_used("--ids-from")) {
+        loadDidIdsFromFile(command.get<std::string>("--ids-from"), options.didIds);
+    }
+    if (options.didIds.empty()) {
+        throw std::runtime_error("Specify at least one DID with --id or --ids-from");
+    }
+}
+
 void loadDidIdsFromFile(const std::string& path, std::vector<uint16_t>& didIds)
 {
     std::ifstream input(path);
@@ -381,6 +416,24 @@ void readDtcRecordArguments(const argparse::ArgumentParser& command, RunOptions&
     if (options.dtcTargets.empty() && !options.dtcAllStored) {
         throw std::runtime_error("Specify --dtc <hex> or --all-dtcs");
     }
+}
+
+void addTxEngineArguments(argparse::ArgumentParser& command)
+{
+    command.add_argument("--set").append()
+        .help("Patch transmitted frames: ID.bN=VALUE (byte) or ID.bN.BIT=0|1, repeatable, e.g. 0x440.b5=0x90");
+    command.add_argument("--monitor").default_value(std::string{})
+        .help("Record TX and RX frames of this run into one CSV (time_ms,can_id,dlc,data,hw_time_us,dir)");
+}
+
+void readTxEngineArguments(const argparse::ArgumentParser& command, RunOptions& options)
+{
+    if (command.is_used("--set")) {
+        for (const auto& spec : command.get<std::vector<std::string>>("--set")) {
+            options.byteOverrides.push_back(parseByteOverride(spec));
+        }
+    }
+    options.txMonitorPath = command.get<std::string>("--monitor");
 }
 
 void readRawFilterArguments(const argparse::ArgumentParser& command, RunOptions& options)
@@ -502,7 +555,8 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     sendCommand.add_argument("--expect-timeout").default_value(false).implicit_value(true).nargs(0).help("Expect no response (RX timeout)");
     sendCommand.add_argument("--repeat").scan<'u', size_t>().default_value(size_t{1}).help("Send request N times");
     sendCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000}).help("UDS response timeout");
-    sendCommand.add_argument("--format").default_value(std::string{"raw"}).help("Response output format: raw or payload");
+    sendCommand.add_argument("--format").default_value(std::string{"payload"})
+        .help("Response output: payload (UDS bytes only, default) or raw/frame (with the 4-byte J2534 CAN id prefix)");
 
     argparse::ArgumentParser canCommand("can");
     canCommand.add_description("Raw CAN frame send / request / periodic / replay");
@@ -533,13 +587,22 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     canRequestCommand.add_argument("-o", "--output").default_value(std::string{}).help("Optional CSV output path");
 
     argparse::ArgumentParser canPeriodicCommand("periodic");
-    canPeriodicCommand.add_description("Send one raw CAN frame periodically");
+    canPeriodicCommand.add_description("Send raw CAN frames periodically, each stream with its own period");
     addCommonConnectionArguments(canPeriodicCommand);
     canPeriodicCommand.add_argument("--bus").help("Bus name override, e.g. \"CAN HS\" or \"CAN MS\"");
-    canPeriodicCommand.add_argument("--can-id").required().help("CAN id (hex), e.g. 7E0");
-    canPeriodicCommand.add_argument("--data").required().help("CAN data bytes, e.g. \"01 02 03 04\"");
-    canPeriodicCommand.add_argument("--interval-ms").scan<'u', size_t>().default_value(size_t{1000}).help("Send interval");
-    canPeriodicCommand.add_argument("--count").scan<'u', size_t>().default_value(size_t{0}).help("Stop after N frames, 0 means unlimited");
+    canPeriodicCommand.add_argument("--can-id").help("Single stream: CAN id (hex), e.g. 7E0");
+    canPeriodicCommand.add_argument("--data").help("Single stream: CAN data bytes, e.g. \"01 02 03 04\"");
+    canPeriodicCommand.add_argument("--interval-ms").scan<'u', size_t>().default_value(size_t{1000}).help("Single stream: send interval");
+    canPeriodicCommand.add_argument("--count").scan<'u', size_t>().default_value(size_t{0}).help("Single stream: stop after N frames, 0 means unlimited");
+    canPeriodicCommand.add_argument("--frame").append()
+        .help("Stream ID:PERIOD_MS:DATA, repeatable, e.g. 0x7E:100:00BB9F");
+    canPeriodicCommand.add_argument("--frames").default_value(std::string{})
+        .help("File with one ID:PERIOD_MS:DATA per line ('#' comments)");
+    canPeriodicCommand.add_argument("--scheduler").default_value(std::string{"auto"})
+        .help("auto: adapter periodic slots, host for the rest; hw: adapter only; sw: host only");
+    canPeriodicCommand.add_argument("--duration-ms").scan<'u', size_t>().default_value(size_t{0})
+        .help("Stop after this many ms, 0 means until Ctrl-C");
+    addTxEngineArguments(canPeriodicCommand);
     canPeriodicCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000}).help("J2534 write timeout");
 
     argparse::ArgumentParser canReplayCommand("replay");
@@ -547,8 +610,17 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     addCommonConnectionArguments(canReplayCommand);
     canReplayCommand.add_argument("--bus").help("Bus name override, e.g. \"CAN HS\" or \"CAN MS\"");
     canReplayCommand.add_argument("-i", "--input").required().help("CSV input path with time_ms,can_id,dlc,data");
-    canReplayCommand.add_argument("--no-timing").default_value(false).implicit_value(true).nargs(0)
-        .help("Replay frames without preserving time_ms deltas");
+    canReplayCommand.add_argument("--no-timing", "--as-fast-as-possible").default_value(false).implicit_value(true).nargs(0)
+        .help("Send frames back to back, ignoring time_ms");
+    canReplayCommand.add_argument("--rate-scale").scan<'g', double>().default_value(1.0)
+        .help("Playback speed multiplier: 2 plays twice as fast, 0.5 half as fast");
+    canReplayCommand.add_argument("--loop").default_value(false).implicit_value(true).nargs(0)
+        .help("Repeat the recording until stopped (or --loop-count passes)");
+    canReplayCommand.add_argument("--loop-count").scan<'u', size_t>().default_value(size_t{0})
+        .help("With --loop: number of passes, 0 means until Ctrl-C");
+    canReplayCommand.add_argument("--print-frames").default_value(false).implicit_value(true).nargs(0)
+        .help("Print one line per transmitted frame (slows fast replays)");
+    addTxEngineArguments(canReplayCommand);
     canReplayCommand.add_argument("--timeout-ms").scan<'u', size_t>().default_value(size_t{1000}).help("J2534 write timeout");
 
     canCommand.add_subparser(canSendCommand);
@@ -634,7 +706,31 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     didReadCommand.add_argument("--id").append()
         .help("DID to read, repeatable hex value, e.g. F190");
     addDidIdsFromArgument(didReadCommand);
+    addDidDefsArgument(didReadCommand);
     addOutputArgument(didReadCommand);
+
+    argparse::ArgumentParser didWatchCommand("watch");
+    didWatchCommand.add_description("Sample DIDs on an interval and print only responses that changed");
+    addUdsConnectionArguments(didWatchCommand);
+    addUdsPreludeArguments(didWatchCommand);
+    didWatchCommand.add_argument("--id").append()
+        .help("DID to watch, repeatable hex value, e.g. EEB5");
+    addDidIdsFromArgument(didWatchCommand);
+    addDidDefsArgument(didWatchCommand);
+    didWatchCommand.add_argument("--interval-ms").scan<'u', size_t>().default_value(size_t{500})
+        .help("Sampling interval for the whole DID set");
+    didWatchCommand.add_argument("--duration-ms").scan<'u', size_t>().default_value(size_t{0})
+        .help("Stop after this many ms, 0 means until Ctrl-C");
+    didWatchCommand.add_argument("--all").default_value(false).implicit_value(true).nargs(0)
+        .help("Print every sample, marking unchanged ones with '='");
+
+    argparse::ArgumentParser didDecodeCommand("decode");
+    didDecodeCommand.add_description("Decode DID bytes with the definitions, offline (checks the definition files)");
+    didDecodeCommand.add_argument("-e", "--ecu").scan<'x', unsigned>().default_value(0x10u).help("ECU id for ECU-specific definitions");
+    didDecodeCommand.add_argument("--id").help("DID (hex), e.g. EEBD; omit to only validate the definitions");
+    didDecodeCommand.add_argument("--data").help("DID data bytes after 62 xx xx, or the whole 62 xx xx ... response");
+    addDidDefsArgument(didDecodeCommand);
+    addDebugArgument(didDecodeCommand);
 
     argparse::ArgumentParser didWriteCommand("write");
     didWriteCommand.add_description("Write a DataByIdentifier value (UDS 2E)");
@@ -664,6 +760,8 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     didScanCommand.add_argument("-o", "--output").default_value(std::string{}).help("Optional CSV output path");
 
     didCommand.add_subparser(didReadCommand);
+    didCommand.add_subparser(didWatchCommand);
+    didCommand.add_subparser(didDecodeCommand);
     didCommand.add_subparser(didWriteCommand);
     didCommand.add_subparser(didScanCommand);
 
@@ -707,6 +805,10 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
         .help("Set suppressPositiveResponse bit (0x80) and do not wait for a reply");
     resetCommand.add_argument("--yes").default_value(false).implicit_value(true).nargs(0)
         .help("Confirm ECU reset");
+    resetCommand.add_argument("--wait-ready").default_value(false).implicit_value(true).nargs(0)
+        .help("After the reset, poll TesterPresent (3E 00) until the ECU answers again");
+    resetCommand.add_argument("--ready-timeout-ms").scan<'u', size_t>().default_value(size_t{10000})
+        .help("Give up --wait-ready after this many ms (exit code 4)");
 
     argparse::ArgumentParser routineCommand("routine");
     routineCommand.add_description("Run one UDS RoutineControl request (31)");
@@ -789,7 +891,7 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
     monitorCommand.add_argument("-o", "--output").default_value(std::string{}).help("Optional CSV output path");
     monitorCommand.add_argument("--baseline-record").default_value(std::string{}).help("Record seen frame keys to this file (snapshot)");
     monitorCommand.add_argument("--baseline-compare").default_value(std::string{}).help("Print only frames whose key is absent from this baseline file");
-    monitorCommand.add_argument("--baseline-key").default_value(std::string{"full"}).help("Frame identity for baseline: \"id\" (CAN ID) or \"full\" (CAN ID + data)");
+    monitorCommand.add_argument("--baseline-key").default_value(std::string{"full"}).help("Frame identity for baseline: \"id\" (CAN ID), \"full\" (CAN ID + data) or \"bits\" (report bits taking values the baseline never had)");
 
     argparse::ArgumentParser reconCaptureCommand("recon-capture");
     reconCaptureCommand.add_description("Capture parameterised raw frames while running a UDS RAM stub");
@@ -986,8 +1088,11 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             if (options.repeatCount == 0) {
                 throw std::runtime_error("--repeat must be greater than zero");
             }
+            if (options.outputMode == "frame") {
+                options.outputMode = "raw";
+            }
             if (options.outputMode != "raw" && options.outputMode != "payload") {
-                throw std::runtime_error("--format must be raw or payload");
+                throw std::runtime_error("--format must be payload, raw or frame");
             }
             return true;
         }
@@ -1038,17 +1143,55 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             options.command = Command::CanPeriodic;
             readCommonConnectionArguments(canPeriodicCommand, options);
             readBusSelectionArgument(canPeriodicCommand, options);
-            options.canId = parseHexId(canPeriodicCommand.get<std::string>("--can-id"));
-            ensureCanIdFits(options.canId, "--can-id");
-            options.requestData = common::parseHexBytes(canPeriodicCommand.get<std::string>("--data"));
-            if (options.requestData.size() > 8) {
-                throw std::runtime_error("Raw CAN data must be at most 8 bytes");
-            }
-            options.intervalMs = canPeriodicCommand.get<size_t>("--interval-ms");
-            options.repeatCount = canPeriodicCommand.get<size_t>("--count");
+            readTxEngineArguments(canPeriodicCommand, options);
             options.timeoutMs = canPeriodicCommand.get<size_t>("--timeout-ms");
-            if (options.intervalMs == 0) {
-                throw std::runtime_error("--interval-ms must be greater than zero");
+            options.periodicDurationMs = canPeriodicCommand.get<size_t>("--duration-ms");
+            options.periodicScheduler = common::toLower(canPeriodicCommand.get<std::string>("--scheduler"));
+            if (options.periodicScheduler != "auto" && options.periodicScheduler != "hw"
+                && options.periodicScheduler != "sw") {
+                throw std::runtime_error("--scheduler must be auto, hw or sw");
+            }
+            const bool single = canPeriodicCommand.is_used("--can-id") || canPeriodicCommand.is_used("--data");
+            if (single) {
+                if (!canPeriodicCommand.is_used("--can-id") || !canPeriodicCommand.is_used("--data")) {
+                    throw std::runtime_error("--can-id and --data go together");
+                }
+                PeriodicFrame frame;
+                frame.canId = parseHexId(canPeriodicCommand.get<std::string>("--can-id"));
+                ensureCanIdFits(frame.canId, "--can-id");
+                frame.data = common::parseHexBytes(canPeriodicCommand.get<std::string>("--data"));
+                if (frame.data.size() > 8) {
+                    throw std::runtime_error("Raw CAN data must be at most 8 bytes");
+                }
+                frame.periodMs = canPeriodicCommand.get<size_t>("--interval-ms");
+                if (frame.periodMs == 0) {
+                    throw std::runtime_error("--interval-ms must be greater than zero");
+                }
+                // Legacy --count: N frames of the single stream, expressed as a duration.
+                const auto count = canPeriodicCommand.get<size_t>("--count");
+                if (count > 0) {
+                    if (canPeriodicCommand.is_used("--duration-ms")) {
+                        throw std::runtime_error("--count and --duration-ms are mutually exclusive");
+                    }
+                    options.periodicDurationMs = count * frame.periodMs;
+                }
+                options.periodicFrames.push_back(std::move(frame));
+            } else if (canPeriodicCommand.is_used("--count") || canPeriodicCommand.is_used("--interval-ms")) {
+                throw std::runtime_error("--count/--interval-ms apply to --can-id/--data; use --duration-ms and ID:PERIOD:DATA");
+            }
+            if (canPeriodicCommand.is_used("--frame")) {
+                for (const auto& spec : canPeriodicCommand.get<std::vector<std::string>>("--frame")) {
+                    options.periodicFrames.push_back(parsePeriodicFrame(spec));
+                }
+            }
+            const auto framesFile = canPeriodicCommand.get<std::string>("--frames");
+            if (!framesFile.empty()) {
+                for (auto& frame : readPeriodicFrames(framesFile)) {
+                    options.periodicFrames.push_back(std::move(frame));
+                }
+            }
+            if (options.periodicFrames.empty()) {
+                throw std::runtime_error("Specify --can-id/--data, --frame or --frames");
             }
             return true;
         }
@@ -1059,6 +1202,20 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             options.replayInputPath = canReplayCommand.get<std::string>("-i");
             options.preserveReplayTiming = !canReplayCommand.get<bool>("--no-timing");
             options.timeoutMs = canReplayCommand.get<size_t>("--timeout-ms");
+            options.replayRateScale = canReplayCommand.get<double>("--rate-scale");
+            if (!(options.replayRateScale > 0.0) || options.replayRateScale > 1000.0) {
+                throw std::runtime_error("--rate-scale must be in (0, 1000]");
+            }
+            if (canReplayCommand.is_used("--rate-scale") && !options.preserveReplayTiming) {
+                throw std::runtime_error("--rate-scale has no effect with --as-fast-as-possible");
+            }
+            options.replayLoop = canReplayCommand.get<bool>("--loop");
+            options.replayLoopCount = canReplayCommand.get<size_t>("--loop-count");
+            if (canReplayCommand.is_used("--loop-count") && !options.replayLoop) {
+                throw std::runtime_error("--loop-count requires --loop");
+            }
+            options.txPrintFrames = canReplayCommand.get<bool>("--print-frames");
+            readTxEngineArguments(canReplayCommand, options);
             return true;
           }
           std::cerr << canCommand;
@@ -1166,21 +1323,43 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
             readUdsConnectionArguments(didReadCommand, options);
             readUdsPreludeArguments(didReadCommand, options);
             options.didOutputPath = didReadCommand.get<std::string>("-o");
-            if (didReadCommand.is_used("--id")) {
-                for (const auto& id : didReadCommand.get<std::vector<std::string>>("--id")) {
-                    const auto value = parseHexId(id);
-                    if (value > 0xFFFF) {
-                        throw std::runtime_error("DID must fit in two bytes: " + id);
-                    }
-                    options.didIds.push_back(static_cast<uint16_t>(value));
+            readDidIdArguments(didReadCommand, options);
+            readDidDefsArgument(didReadCommand, options);
+            return true;
+          }
+          if (didCommand.is_subcommand_used(didDecodeCommand)) {
+            options.command = Command::DidDecode;
+            const auto ecu = didDecodeCommand.get<unsigned>("--ecu");
+            if (ecu > 0xFF) {
+                throw std::runtime_error("--ecu must fit in one byte");
+            }
+            options.ecuId = static_cast<uint8_t>(ecu);
+            readDidDefsArgument(didDecodeCommand, options);
+            if (didDecodeCommand.is_used("--id") != didDecodeCommand.is_used("--data")) {
+                throw std::runtime_error("--id and --data go together");
+            }
+            if (didDecodeCommand.is_used("--id")) {
+                const auto value = parseHexId(didDecodeCommand.get<std::string>("--id"));
+                if (value > 0xFFFF) {
+                    throw std::runtime_error("DID must fit in two bytes");
                 }
+                options.didIds.push_back(static_cast<uint16_t>(value));
+                options.requestData = common::parseHexBytes(didDecodeCommand.get<std::string>("--data"));
             }
-            if (didReadCommand.is_used("--ids-from")) {
-                loadDidIdsFromFile(didReadCommand.get<std::string>("--ids-from"), options.didIds);
+            return true;
+          }
+          if (didCommand.is_subcommand_used(didWatchCommand)) {
+            options.command = Command::DidWatch;
+            readUdsConnectionArguments(didWatchCommand, options);
+            readUdsPreludeArguments(didWatchCommand, options);
+            readDidIdArguments(didWatchCommand, options);
+            readDidDefsArgument(didWatchCommand, options);
+            options.intervalMs = didWatchCommand.get<size_t>("--interval-ms");
+            if (options.intervalMs == 0) {
+                throw std::runtime_error("--interval-ms must be greater than zero");
             }
-            if (options.didIds.empty()) {
-                throw std::runtime_error("Specify at least one DID with --id or --ids-from");
-            }
+            options.monitorDurationMs = didWatchCommand.get<size_t>("--duration-ms");
+            options.didWatchAll = didWatchCommand.get<bool>("--all");
             return true;
           }
           if (didCommand.is_subcommand_used(didWriteCommand)) {
@@ -1261,6 +1440,14 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
                                          "an addressed reset uses the selected ECU's bus");
             }
             options.confirmDestructive = resetCommand.get<bool>("--yes");
+            if (resetCommand.get<bool>("--wait-ready")) {
+                options.resetReadyTimeoutMs = resetCommand.get<size_t>("--ready-timeout-ms");
+                if (options.resetReadyTimeoutMs == 0) {
+                    throw std::runtime_error("--ready-timeout-ms must be greater than zero");
+                }
+            } else if (resetCommand.is_used("--ready-timeout-ms")) {
+                throw std::runtime_error("--ready-timeout-ms requires --wait-ready");
+            }
             return true;
         }
         if (program.is_subcommand_used(routineCommand)) {
@@ -1336,8 +1523,10 @@ bool parseOptions(int argc, const char* argv[], RunOptions& options)
                 options.baselineKey = BaselineKey::Id;
             } else if (baselineKey == "full") {
                 options.baselineKey = BaselineKey::Full;
+            } else if (baselineKey == "bits") {
+                options.baselineKey = BaselineKey::Bits;
             } else {
-                throw std::runtime_error("monitor --baseline-key must be \"id\" or \"full\"");
+                throw std::runtime_error("monitor --baseline-key must be \"id\", \"full\" or \"bits\"");
             }
             return true;
         }

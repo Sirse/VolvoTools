@@ -1,9 +1,11 @@
 #include "RawCanCommands.hpp"
 
+#include "BitBaseline.hpp"
 #include "DiagContext.hpp"
 #include "IsoTpFrame.hpp"
 #include "IsoTpReassemble.hpp"
 #include "OutputFormat.hpp"
+#include "TxEngine.hpp"
 
 #include <common/Util.hpp>
 #include <j2534/J2534.hpp>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -406,80 +409,207 @@ void runCanPeriodic(const std::vector<j2534::DeviceInfo>& devices, const RunOpti
 {
     const auto busInfo = selectedRawCanBus(options);
     const auto device = common::selectSingleDevice(devices, options.deviceName);
+    auto frames = options.periodicFrames;
+    for (auto& frame : frames) {
+        ensureCanIdFitsBus(frame.canId, busInfo);
+        applyByteOverrides(frame.canId, frame.data, options.byteOverrides);
+    }
     LOG(INFO) << "VolvoDiag can-periodic device=" << device.deviceName
               << " platform=" << options.platformName
               << " bus=" << busInfo.name
-              << " canId=0x" << options.canId;
-    ensureCanIdFitsBus(options.canId, busInfo);
+              << " frames=" << frames.size()
+              << " scheduler=" << options.periodicScheduler;
     auto j2534 = openDevice(device);
     auto channel = common::openRawCanChannel(*j2534, busInfo, options.baudrateOverride);
-    const auto frame = common::makeCanFrame(options.canId, options.requestData);
+    TxSession session{*channel, options.txMonitorPath};
 
-    // Hardware periodic TX. --count is approximate: there is no frame callback.
-    auto periodicMsg = common::makePassThruMsg(channel->getProtocolId(), channel->getTxFlags(), frame);
-    unsigned long msgId = 0;
-    const auto status = channel->startPeriodicMsg(periodicMsg, msgId,
-                                                  static_cast<unsigned long>(options.intervalMs));
-    if (status != STATUS_NOERROR) {
-        throw std::runtime_error("Failed to start periodic raw CAN message: " + common::j2534StatusToString(status));
-    }
+    // Adapter periodic slots are exact and cost no host time, but there are few of them
+    // (often 10 per channel) and they only take 5..65535 ms. auto uses them while they
+    // last and schedules the rest on the host; sw forces the host for every stream.
+    struct SoftStream {
+        TxSession::Frame frame;
+        std::chrono::microseconds period;
+        std::chrono::steady_clock::time_point next;
+    };
+    std::vector<unsigned long> hardwareIds;
+    std::vector<SoftStream> softStreams;
+    const auto stopHardware = [&]() {
+        for (const auto id : hardwareIds) {
+            channel->stopPeriodicMsg(id);
+        }
+        hardwareIds.clear();
+    };
+    try {
+        for (const auto& frame : frames) {
+            bool started = false;
+            if (options.periodicScheduler != "sw" && frame.periodMs >= 5 && frame.periodMs <= 65535) {
+                auto msg = common::makePassThruMsg(channel->getProtocolId(), channel->getTxFlags(),
+                                                   common::makeCanFrame(frame.canId, frame.data));
+                unsigned long msgId = 0;
+                const auto status = channel->startPeriodicMsg(msg, msgId, static_cast<unsigned long>(frame.periodMs));
+                if (status == STATUS_NOERROR) {
+                    hardwareIds.push_back(msgId);
+                    started = true;
+                } else if (options.periodicScheduler == "hw") {
+                    throw std::runtime_error("Adapter refused periodic " + formatCanId(frame.canId) + ": "
+                        + common::j2534StatusToString(status) + " (use --scheduler auto or sw)");
+                }
+            } else if (options.periodicScheduler == "hw") {
+                throw std::runtime_error("Adapter periodic needs 5..65535 ms, " + formatCanId(frame.canId)
+                    + " asks for " + std::to_string(frame.periodMs) + " ms (use --scheduler auto or sw)");
+            }
+            if (!started) {
+                softStreams.push_back({{frame.canId, frame.data},
+                                       std::chrono::milliseconds(frame.periodMs),
+                                       std::chrono::steady_clock::now()});
+            }
+            std::cout << "Periodic TX: can_id=" << formatCanId(frame.canId)
+                      << " dlc=" << frame.data.size()
+                      << " data=" << formatBytes(frame.data)
+                      << " period_ms=" << frame.periodMs
+                      << " scheduler=" << (started ? "hw" : "sw") << std::endl;
+        }
+        std::cout << (options.periodicDurationMs > 0
+                          ? "Running for " + std::to_string(options.periodicDurationMs) + " ms"
+                          : std::string{"Running (Ctrl-C to stop)"}) << std::endl;
 
-    std::cout << "Periodic TX started: can_id=" << formatCanId(options.canId)
-              << " dlc=" << options.requestData.size()
-              << " data=" << formatBytes(options.requestData)
-              << " interval_ms=" << options.intervalMs;
-    if (options.repeatCount > 0) {
-        std::cout << " count=" << options.repeatCount;
-    } else {
-        std::cout << " (Ctrl-C to stop)";
-    }
-    std::cout << std::endl;
-
-    const auto start = std::chrono::steady_clock::now();
-    while (!stopRequested.load()) {
-        if (options.repeatCount > 0) {
-            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            if (static_cast<size_t>(elapsedMs) >= options.repeatCount * options.intervalMs) {
+        const auto deadline = options.periodicDurationMs > 0
+            ? session.start() + std::chrono::milliseconds(options.periodicDurationMs)
+            : std::chrono::steady_clock::time_point::max();
+        std::vector<TxSession::Frame> batch;
+        while (!stopRequested.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
                 break;
             }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        // Drain frames collected by the pass-all filter.
-        channel->clearRx();
-    }
+            auto wake = std::min(deadline, now + std::chrono::milliseconds(50));
+            for (const auto& stream : softStreams) {
+                wake = std::min(wake, stream.next);
+            }
+            if (!session.waitUntil(wake)) {
+                break;
+            }
 
-    channel->stopPeriodicMsg(msgId);
-    std::cout << "Periodic TX stopped" << std::endl;
+            batch.clear();
+            const auto sendTime = std::chrono::steady_clock::now();
+            for (auto& stream : softStreams) {
+                if (stream.next > sendTime) {
+                    continue;
+                }
+                batch.push_back(stream.frame);
+                // Keep the grid absolute so periods do not drift; after a stall (a slow
+                // write, a paused console) restart from now instead of bursting the backlog.
+                stream.next += stream.period;
+                if (stream.next <= sendTime) {
+                    stream.next = sendTime + stream.period;
+                }
+            }
+            session.send(batch, static_cast<unsigned long>(options.timeoutMs));
+        }
+    }
+    catch (...) {
+        stopHardware();
+        throw;
+    }
+    stopHardware();
+    session.drain();
+    std::cout << "Periodic TX stopped: sw_frames=" << session.sentCount();
+    if (!options.txMonitorPath.empty()) {
+        std::cout << " rx_frames=" << session.receivedCount() << " monitor=" << options.txMonitorPath;
+    }
+    std::cout << std::endl;
 }
 
 void runCanReplay(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
 {
-    const auto frames = readReplayFrames(options.replayInputPath);
+    auto frames = readReplayFrames(options.replayInputPath);
+    if (frames.empty()) {
+        throw std::runtime_error("Replay input has no frames: " + options.replayInputPath);
+    }
     const auto busInfo = selectedRawCanBus(options);
+    // Overrides are static per frame, so they are applied once up front, not per pass.
+    for (auto& frame : frames) {
+        ensureCanIdFitsBus(frame.canId, busInfo);
+        applyByteOverrides(frame.canId, frame.data, options.byteOverrides);
+    }
     const auto device = common::selectSingleDevice(devices, options.deviceName);
     LOG(INFO) << "VolvoDiag can-replay device=" << device.deviceName
               << " platform=" << options.platformName
               << " bus=" << busInfo.name
-              << " frames=" << frames.size();
+              << " frames=" << frames.size()
+              << " timed=" << options.preserveReplayTiming
+              << " rate_scale=" << options.replayRateScale
+              << " loop=" << options.replayLoop;
     auto j2534 = openDevice(device);
     auto channel = common::openRawCanChannel(*j2534, busInfo, options.baudrateOverride);
+    TxSession session{*channel, options.txMonitorPath};
 
-    for (size_t i = 0; i < frames.size() && !stopRequested.load(); ++i) {
-        if (options.preserveReplayTiming && i > 0 && frames[i].timeMs > frames[i - 1].timeMs) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(frames[i].timeMs - frames[i - 1].timeMs));
+    // Every due time is computed from the pass start, never from the previous frame, so
+    // scheduling error does not accumulate over a long recording. Frames that are already
+    // due go out together in one PassThruWriteMsgs call.
+    constexpr size_t kMaxBatch = 16;
+    const auto scale = options.replayRateScale;
+    const auto firstTime = frames.front().timeMs;
+    const auto passLength = replayOffset(frames.back().timeMs, firstTime, scale) + loopGap(frames, scale);
+    const auto timeout = static_cast<unsigned long>(options.timeoutMs);
+    auto passStart = session.start();
+    std::chrono::microseconds maxLate{0};
+    size_t passes = 0;
+    std::vector<TxSession::Frame> batch;
+    while (!stopRequested.load()) {
+        for (size_t i = 0; i < frames.size() && !stopRequested.load();) {
+            batch.clear();
+            const size_t first = i;
+            if (options.preserveReplayTiming) {
+                const auto due = passStart + replayOffset(frames[i].timeMs, firstTime, scale);
+                if (!session.waitUntil(due)) {
+                    break; // stopped while waiting: send nothing more
+                }
+                const auto now = std::chrono::steady_clock::now();
+                maxLate = std::max(maxLate, std::chrono::duration_cast<std::chrono::microseconds>(now - due));
+                while (i < frames.size() && batch.size() < kMaxBatch
+                       && passStart + replayOffset(frames[i].timeMs, firstTime, scale) <= now) {
+                    batch.push_back({frames[i].canId, frames[i].data});
+                    ++i;
+                }
+            } else {
+                while (i < frames.size() && batch.size() < kMaxBatch) {
+                    batch.push_back({frames[i].canId, frames[i].data});
+                    ++i;
+                }
+                session.drain();
+            }
+            session.send(batch, timeout);
+            if (options.txPrintFrames) {
+                for (size_t k = first; k < i; ++k) {
+                    std::cout << "TX[" << (k + 1) << "/" << frames.size() << "]: can_id="
+                              << formatCanId(frames[k].canId)
+                              << " dlc=" << frames[k].data.size()
+                              << " data=" << formatBytes(frames[k].data) << '\n';
+                }
+            }
         }
-        const auto frame = common::makeCanFrame(frames[i].canId, frames[i].data);
-        const auto status = channel->writeMsg(frame, static_cast<unsigned long>(options.timeoutMs));
-        if (status != STATUS_NOERROR) {
-            throw std::runtime_error("Failed to replay raw CAN frame: " + common::j2534StatusToString(status));
+        ++passes;
+        if (!options.replayLoop || (options.replayLoopCount > 0 && passes >= options.replayLoopCount)) {
+            break;
         }
-        std::cout << "TX[" << (i + 1) << "/" << frames.size() << "]: can_id="
-                  << formatCanId(frames[i].canId)
-                  << " dlc=" << frames[i].data.size()
-                  << " data=" << formatBytes(frames[i].data)
-                  << std::endl;
+        passStart += passLength;
     }
+    session.drain();
+
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - session.start()).count();
+    std::cout << "Replay " << (stopRequested.load() ? "stopped" : "done")
+              << ": frames=" << session.sentCount()
+              << " passes=" << passes
+              << " elapsed_s=" << std::fixed << std::setprecision(2) << elapsed
+              << " rate_fps=" << std::setprecision(0) << (elapsed > 0 ? session.sentCount() / elapsed : 0.0);
+    if (options.preserveReplayTiming) {
+        std::cout << " max_late_ms=" << std::setprecision(2) << maxLate.count() / 1000.0;
+    }
+    if (!options.txMonitorPath.empty()) {
+        std::cout << " rx_frames=" << session.receivedCount() << " monitor=" << options.txMonitorPath;
+    }
+    std::cout << std::endl;
 }
 
 void runWake(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
@@ -641,27 +771,107 @@ void runMonitor(const std::vector<j2534::DeviceInfo>& devices, const RunOptions&
     channel->clearRx();
 
     // Compare skips known frames; record saves seen keys on exit.
-    std::set<std::string> baseline;
-    if (!options.baselinePath.empty()) {
-        baseline = loadBaselineKeys(options.baselinePath);
-    }
+    const bool bitMode = options.baselineKey == BaselineKey::Bits;
     const bool comparing = !options.baselinePath.empty();
     const bool recording = !options.baselineOutPath.empty();
+    std::set<std::string> baseline;
     std::set<std::string> recorded;
+    BitBaseline bitBaseline;
+    BitBaseline bitRecorded;
+    if (comparing) {
+        if (bitMode) {
+            bitBaseline = BitBaseline::load(options.baselinePath);
+        } else {
+            baseline = loadBaselineKeys(options.baselinePath);
+        }
+    }
+    BitEventDetector bitEvents{bitBaseline};
+    const bool reportingBits = bitMode && comparing;
 
-    output.line("time_ms,can_id,dlc,data,hw_time_us");
+    // In bit-compare mode the rows are events, not frames: one per bit that took a value
+    // the baseline never had, plus one per CAN id the baseline never saw.
+    if (!jsonOutput()) {
+        output.line(reportingBits ? "time_ms,can_id,event,byte,bit,from,to,data,hw_time_us"
+                                  : "time_ms,can_id,dlc,data,hw_time_us");
+    }
     const auto start = std::chrono::steady_clock::now();
     size_t matchedCount = 0;
     const auto deadline = options.monitorDurationMs > 0
         ? start + std::chrono::milliseconds(options.monitorDurationMs)
         : std::chrono::steady_clock::time_point::max();
-    while (!stopRequested.load()) {
+    const auto writeBitRow = [&](int64_t tMs, uint32_t canId, const std::vector<uint8_t>& data,
+                                 const PASSTHRU_MSG& msg, const BitEvent* event) {
+        output.each([&](std::ostream& os) {
+            if (jsonOutput()) {
+                JsonLine json;
+                json.str("type", event ? "bit" : "new_id").integer("t_ms", tMs).str("can_id", formatCanId(canId));
+                if (event) {
+                    json.integer("byte", static_cast<int64_t>(event->byte))
+                        .integer("bit", static_cast<int64_t>(event->bit));
+                    if (event->from < 0) {
+                        json.null("from");
+                    } else {
+                        json.integer("from", event->from);
+                    }
+                    json.integer("to", event->to);
+                }
+                json.str("data", formatBytes(data)).integer("hw_time_us", msg.Timestamp);
+                os << json.text() << std::endl;
+                return;
+            }
+            os << tMs << ',' << formatCanId(canId) << ',';
+            if (event) {
+                os << "bit," << event->byte << ',' << event->bit << ','
+                   << (event->from < 0 ? std::string{} : std::to_string(event->from)) << ',' << event->to;
+            } else {
+                os << "new_id,,,,";
+            }
+            os << ',' << formatBytes(data) << ',' << msg.Timestamp << std::endl;
+        });
+    };
+    const auto countReached = [&]() {
+        return options.monitorCount > 0 && matchedCount >= options.monitorCount;
+    };
+    while (!stopRequested.load() && !countReached()) {
         if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
         const auto msgs = readCanBatch(*channel, 250);
         for (const auto& msg : msgs) {
             if (!shouldPrintFrame(msg, options.rawFilters, options.txEchoFilter)) {
+                continue;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            if (bitMode) {
+                const auto canId = common::canIdFromFrame(msg);
+                const auto* data = msg.Data + 4;
+                const auto length = static_cast<size_t>(msg.DataSize - 4);
+                if (recording) {
+                    bitRecorded.observe(canId, data, length);
+                }
+                if (!reportingBits) {
+                    // Recording counts frames, like the id/full keys do, so --count ends it.
+                    ++matchedCount;
+                    if (countReached()) {
+                        break;
+                    }
+                    continue;
+                }
+                bool newId = false;
+                const auto events = bitEvents.feed(canId, data, length, newId);
+                const std::vector<uint8_t> bytes(data, data + length);
+                if (newId) {
+                    writeBitRow(elapsed.count(), canId, bytes, msg, nullptr);
+                    ++matchedCount;
+                }
+                for (const auto& event : events) {
+                    writeBitRow(elapsed.count(), canId, bytes, msg, &event);
+                    ++matchedCount;
+                }
+                if (countReached()) {
+                    break;
+                }
                 continue;
             }
             if (comparing || recording) {
@@ -673,16 +883,11 @@ void runMonitor(const std::vector<j2534::DeviceInfo>& devices, const RunOptions&
                     continue;
                 }
             }
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
             output.each([&elapsed, &msg](std::ostream& os) { writeFrame(os, elapsed, msg); });
             ++matchedCount;
-            if (options.monitorCount > 0 && matchedCount >= options.monitorCount) {
+            if (countReached()) {
                 break;
             }
-        }
-        if (options.monitorCount > 0 && matchedCount >= options.monitorCount) {
-            break;
         }
     }
 
@@ -691,9 +896,20 @@ void runMonitor(const std::vector<j2534::DeviceInfo>& devices, const RunOptions&
     }
 
     if (recording) {
-        writeBaselineKeys(options.baselineOutPath, recorded);
-        std::cout << "Baseline written: " << options.baselineOutPath
-                  << " (" << recorded.size() << " keys)" << std::endl;
+        size_t keys = recorded.size();
+        if (bitMode) {
+            bitRecorded.save(options.baselineOutPath);
+            keys = bitRecorded.size();
+        } else {
+            writeBaselineKeys(options.baselineOutPath, recorded);
+        }
+        if (jsonOutput()) {
+            JsonLine().str("type", "baseline").str("path", options.baselineOutPath)
+                .integer("keys", static_cast<int64_t>(keys)).print();
+        } else {
+            std::cout << "Baseline written: " << options.baselineOutPath
+                      << " (" << keys << (bitMode ? " ids" : " keys") << ")" << std::endl;
+        }
     }
 }
 

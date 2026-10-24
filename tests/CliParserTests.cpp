@@ -371,6 +371,34 @@ TEST(Cli, SendFormatFlag)
     EXPECT_FALSE(parse({"send", "-f", "P3", "--data", "22 F1 90", "--format", "bogus"}, o));
 }
 
+TEST(Cli, SendDefaultsToPayloadAndAcceptsFrameAlias)
+{
+    // The raw form leads with the J2534 CAN id prefix (00 00 07 28), which bench scripts
+    // kept mistaking for response bytes; it is opt-in now.
+    RunOptions o;
+    ASSERT_TRUE(parse({"send", "-f", "P3", "--data", "22 F1 90"}, o));
+    EXPECT_EQ(o.outputMode, "payload");
+    RunOptions f;
+    ASSERT_TRUE(parse({"send", "-f", "P3", "--data", "22 F1 90", "--format", "frame"}, f));
+    EXPECT_EQ(f.outputMode, "raw");
+}
+
+TEST(Cli, ResetWaitReady)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"reset", "-f", "P3", "--yes"}, o));
+    EXPECT_EQ(o.resetReadyTimeoutMs, 0u);
+    RunOptions w;
+    ASSERT_TRUE(parse({"reset", "-f", "P3", "--yes", "--wait-ready"}, w));
+    EXPECT_EQ(w.resetReadyTimeoutMs, 10000u);
+    RunOptions t;
+    ASSERT_TRUE(parse({"reset", "-f", "P3", "--yes", "--wait-ready", "--ready-timeout-ms", "2500"}, t));
+    EXPECT_EQ(t.resetReadyTimeoutMs, 2500u);
+    RunOptions bad;
+    EXPECT_FALSE(parse({"reset", "-f", "P3", "--yes", "--ready-timeout-ms", "2500"}, bad));
+    EXPECT_FALSE(parse({"reset", "-f", "P3", "--yes", "--wait-ready", "--ready-timeout-ms", "0"}, bad));
+}
+
 TEST(Cli, ProbeReassembleFlag)
 {
     RunOptions o;
@@ -452,4 +480,98 @@ TEST(Cli, ReconCaptureAllowsOmittedReferenceBytes)
         "--health-did-expect", "62 D1 00 02"}, o));
     EXPECT_EQ(o.command, Command::ReconCapture);
     EXPECT_TRUE(o.reconReferenceBytes.empty());
+}
+
+// ---- can periodic / can replay transmit engine -------------------------------
+
+TEST(Cli, PeriodicSingleStreamKeepsLegacyFlags)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"can", "periodic", "-f", "P3", "--can-id", "7E0", "--data", "01 02",
+                       "--interval-ms", "50", "--count", "10"}, o));
+    ASSERT_EQ(o.periodicFrames.size(), 1u);
+    EXPECT_EQ(o.periodicFrames[0].canId, 0x7E0u);
+    EXPECT_EQ(o.periodicFrames[0].periodMs, 50u);
+    EXPECT_EQ(o.periodicDurationMs, 500u);
+    EXPECT_EQ(o.periodicScheduler, "auto");
+}
+
+TEST(Cli, PeriodicMultipleStreamsAndOverrides)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"can", "periodic", "-f", "P3", "--frame", "0x7E:100:00BB9F",
+                       "--frame", "0x440:20:0000000000000000", "--set", "0x440.b5=0x90",
+                       "--scheduler", "sw", "--duration-ms", "3000", "--monitor", "run.csv"}, o));
+    ASSERT_EQ(o.periodicFrames.size(), 2u);
+    EXPECT_EQ(o.periodicFrames[1].periodMs, 20u);
+    ASSERT_EQ(o.byteOverrides.size(), 1u);
+    EXPECT_EQ(o.byteOverrides[0].index, 5u);
+    EXPECT_EQ(o.periodicScheduler, "sw");
+    EXPECT_EQ(o.periodicDurationMs, 3000u);
+    EXPECT_EQ(o.txMonitorPath, "run.csv");
+}
+
+TEST(Cli, PeriodicRejectsInconsistentArguments)
+{
+    RunOptions o;
+    EXPECT_FALSE(parse({"can", "periodic", "-f", "P3"}, o));
+    EXPECT_FALSE(parse({"can", "periodic", "-f", "P3", "--can-id", "7E0"}, o));
+    EXPECT_FALSE(parse({"can", "periodic", "-f", "P3", "--frame", "7E:10:00", "--count", "5"}, o));
+    EXPECT_FALSE(parse({"can", "periodic", "-f", "P3", "--frame", "7E:10:00", "--scheduler", "fast"}, o));
+    EXPECT_FALSE(parse({"can", "periodic", "-f", "P3", "--frame", "7E:10:00", "--set", "7E.b9=1"}, o));
+}
+
+TEST(Cli, ReplayEngineFlags)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"can", "replay", "-f", "P3", "-i", "rec.csv", "--rate-scale", "2.5", "--loop",
+                       "--loop-count", "3", "--set", "0x440.b1.0=1", "--monitor", "out.csv"}, o));
+    EXPECT_DOUBLE_EQ(o.replayRateScale, 2.5);
+    EXPECT_TRUE(o.replayLoop);
+    EXPECT_EQ(o.replayLoopCount, 3u);
+    EXPECT_TRUE(o.preserveReplayTiming);
+    EXPECT_FALSE(o.txPrintFrames);
+    EXPECT_EQ(o.txMonitorPath, "out.csv");
+
+    RunOptions fast;
+    ASSERT_TRUE(parse({"can", "replay", "-f", "P3", "-i", "rec.csv", "--as-fast-as-possible"}, fast));
+    EXPECT_FALSE(fast.preserveReplayTiming);
+
+    RunOptions bad;
+    EXPECT_FALSE(parse({"can", "replay", "-f", "P3", "-i", "rec.csv", "--rate-scale", "0"}, bad));
+    EXPECT_FALSE(parse({"can", "replay", "-f", "P3", "-i", "rec.csv", "--loop-count", "2"}, bad));
+    EXPECT_FALSE(parse({"can", "replay", "-f", "P3", "-i", "rec.csv", "--no-timing", "--rate-scale", "2"}, bad));
+}
+
+// ---- did watch / bit baseline ------------------------------------------------
+
+TEST(Cli, DidWatchDefaultsAndFlags)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"did", "watch", "-f", "P3", "--id", "EEB5"}, o));
+    EXPECT_EQ(o.command, Command::DidWatch);
+    EXPECT_EQ(o.didIds, (std::vector<uint16_t>{0xEEB5}));
+    EXPECT_EQ(o.intervalMs, 500u);
+    EXPECT_EQ(o.monitorDurationMs, 0u);
+    EXPECT_FALSE(o.didWatchAll);
+
+    RunOptions w;
+    ASSERT_TRUE(parse({"did", "watch", "-f", "P3", "--id", "EEB5", "--id", "EEBD",
+                       "--interval-ms", "200", "--duration-ms", "10000", "--all"}, w));
+    EXPECT_EQ(w.didIds.size(), 2u);
+    EXPECT_EQ(w.intervalMs, 200u);
+    EXPECT_TRUE(w.didWatchAll);
+
+    RunOptions bad;
+    EXPECT_FALSE(parse({"did", "watch", "-f", "P3"}, bad));
+    EXPECT_FALSE(parse({"did", "watch", "-f", "P3", "--id", "EEB5", "--interval-ms", "0"}, bad));
+}
+
+TEST(Cli, MonitorBitBaselineKey)
+{
+    RunOptions o;
+    ASSERT_TRUE(parse({"monitor", "-f", "P3", "--baseline-compare", "base.txt", "--baseline-key", "bits"}, o));
+    EXPECT_EQ(o.baselineKey, BaselineKey::Bits);
+    RunOptions bad;
+    EXPECT_FALSE(parse({"monitor", "-f", "P3", "--baseline-key", "bytes"}, bad));
 }

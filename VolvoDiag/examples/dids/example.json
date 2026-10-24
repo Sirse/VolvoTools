@@ -1,0 +1,31 @@
+{
+  // Format walkthrough. The generic DIDs below are standard ISO 14229 identifiers; the
+  // 0xFD00 block is invented to show every field kind and is NOT a real Volvo DID.
+  // Comments and trailing commas are accepted by VolvoDiag.
+  "$schema": "../../schema/dids.schema.json",
+  "format": "volvodiag-dids/1",
+  "dids": [
+    {
+      "did": "0xF190",
+      "name": "VIN",
+      "length": 17,
+      "params": [
+        { "name": "VIN", "byte": 0, "bits": 136, "type": "ascii" }
+      ]
+    },
+    {
+      "did": "0xFD00",
+      "name": "ExampleStatus",
+      "description": "Illustration only: one of each field kind.",
+      "length": 6,
+      "params": [
+        { "name": "Seatbelt",    "byte": 0, "bit": 3, "bits": 1, "enum": { "0": "off", "1": "on" } },
+        { "name": "Gear",        "byte": 0, "bit": 4, "bits": 4, "enum": { "0": "P", "1": "R", "2": "N", "3": "D", "0xF": "invalid" } },
+        { "name": "CoolantTemp", "byte": 1, "conversion": "x-40", "unit": "°C" },
+        { "name": "Speed",       "byte": 2, "bits": 16, "conversion": "x*0.01", "unit": "km/h", "decimals": 2 },
+        { "name": "Torque",      "byte": 4, "bits": 12, "bit": 4, "type": "signed", "conversion": "x*0.5", "unit": "Nm" },
+        { "name": "Counter",     "byte": 5, "bits": 4, "type": "bcd" }
+      ]
+    }
+  ]
+}

@@ -12,6 +12,10 @@ void runBuses(const RunOptions& options);
 void runSend(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runIdent(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runDidRead(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
+// Samples DIDs on a fixed interval and prints only the ones whose response changed.
+void runDidWatch(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
+// Offline: validates the definitions and decodes given bytes; no adapter is opened.
+void runDidDecode(const RunOptions& options);
 void runDidWrite(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runDidScan(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);
 void runScan(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options);

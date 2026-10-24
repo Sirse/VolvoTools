@@ -156,11 +156,11 @@ RoutineControl start/stop/scan, а также шаги сценариев с с�
 | Команда | Действие |
 |---|---|
 | `ident` | базовая идентификация ECU |
-| `send --data "22 F1 90"` | произвольный UDS-запрос; `--format payload|frame`, `--session`, `--timeout-ms` |
+| `send --data "22 F1 90"` | произвольный UDS-запрос; по умолчанию печатает только UDS-байты и `rx_can_id=0x728`; `--format frame` добавляет 4-байтный CAN id J2534 в начало; `--session`, `--timeout-ms` |
 | `session --type extended` | DiagnosticSessionControl (10) |
 | `tester-present [--interval-ms N]` | TesterPresent (3E); с интервалом держит сессию живой, пока работает процесс |
 | `ecu-scan` | опрос сконфигурированных ECU платформы |
-| `reset [--type hard] --yes` | ECUReset (11); без `--yes` отклоняется; `--functional` — аварийный broadcast |
+| `reset [--type hard] --yes` | ECUReset (11); без `--yes` отклоняется; `--functional` — аварийный broadcast; `--wait-ready [--ready-timeout-ms 10000]` — после сброса опрашивает `3E 00`, пока ECU не ответит (вместо `sleep 2`), по таймауту код выхода 4 |
 
 ### DataByIdentifier
 
@@ -168,7 +168,79 @@ RoutineControl start/stop/scan, а также шаги сценариев с с�
 VolvoDiag did read -f p3 -e 0x10 --id F18C --id F1AF
 VolvoDiag did write -f p3 -e 0x10 --id F1A0 --data "01 02" --yes
 VolvoDiag did scan -f p3 -e 0x10 --from D100 --to D1FF -o did_scan.csv
+VolvoDiag did watch -f p3 -e 0x10 --id EEB5 --id EEBD --interval-ms 500
 ```
+
+`did watch` опрашивает набор DID по сетке `--interval-ms` (по умолчанию 500) и печатает только изменившиеся ответы: `[старые байты] -> [новые байты]` и номера изменившихся байтов. Первый опрос каждого DID печатается целиком. Отказ (NRC или таймаут) тоже считается состоянием, поэтому появление и исчезновение ответа видно как изменение. `--all` печатает каждый опрос, неизменные — через `=`. `--duration-ms` ограничивает время работы. Сессию держат сами чтения, пока интервал меньше S3 (5 с).
+
+`did read` читает и печатает каждый DID отдельно: отказ одного не скрывает остальные. Но если отказал хоть один, команда завершается ненулевым кодом (первого отказа: 4 — таймаут, 5 — NRC, 6 — ответ на другой DID). Ответ с чужим DID (запоздавший ответ на предыдущий запрос) не выдаётся за значение текущего.
+
+### Расшифровка DID по описаниям (`--defs`)
+
+`did read` и `did watch` расшифровывают ответы по JSON-описаниям: `--defs файл.json` или `--defs каталог/` (все `*.json`, флаг повторяемый). Если флага нет, описания берутся из переменной `VOLVODIAG_DIDS` (пути через `;`). Без описания DID печатается как раньше.
+
+```
+VolvoDiag did read  -f p3 -e 0x40 --defs dids/ --id EEBD
+  Lamps (0xeebd): Seatbelt=on MainBeam=off CoolantTemp=85 °C    [08 7d ...]
+VolvoDiag did watch -f p3 -e 0x40 --defs dids/ --id EEBD
+       0 ms  0xeebd Lamps: Seatbelt=off MainBeam=off CoolantTemp=84 °C  [...]
+    1500 ms  0xeebd Lamps: [...] -> [...]  Seatbelt: off -> on
+VolvoDiag did decode --defs dids/                                   # только проверить файлы
+VolvoDiag did decode --defs dids/ -e 0x40 --id EEBD --data "62 EE BD 08 7D"   # офлайн, без адаптера
+```
+
+Формат `volvodiag-dids/1` описан схемой [VolvoDiag/schema/dids.schema.json](VolvoDiag/schema/dids.schema.json): редактор с поддержкой JSON Schema (VS Code и др.) подсказывает поля и подсвечивает ошибки, если в файле указан `"$schema"`. Пример со всеми видами полей — [VolvoDiag/examples/dids/example.json](VolvoDiag/examples/dids/example.json). Модель взята из ODX (ISO 22901), формулы пересчёта — в стиле VIDA/CARCOM, поэтому значения из VIDA переносятся без перевода.
+
+```jsonc
+{
+  "$schema": "../schema/dids.schema.json",
+  "format": "volvodiag-dids/1",
+  "ecu": { "id": "0x40", "name": "CEM" },        // без "ecu" — общие описания для любого ЭБУ
+  "dids": [
+    { "did": "0xEEBD", "name": "Lamps", "length": 6, "params": [
+      { "name": "Seatbelt", "byte": 0, "bit": 3, "bits": 1, "enum": { "0": "off", "1": "on" } },
+      { "name": "CoolantTemp", "byte": 1, "conversion": "x-40", "unit": "°C" },
+      { "name": "Speed", "byte": 2, "bits": 16, "conversion": "x*0.01", "unit": "km/h", "decimals": 2 }
+    ] }
+  ]
+}
+```
+
+| Поле параметра | Смысл |
+|---|---|
+| `byte` | первый байт поля; 0 — первый байт данных после `62 xx xx` |
+| `bits` | ширина, по умолчанию 8. Числовые поля — до 64 бит, `ascii`/`hex` — любое кратное 8 |
+| `bit` | сколько младших бит отбросить. Поле читается как одно big-endian число по байтам `byte…byte+n-1` (n = ⌈(bit+bits)/8⌉), сдвигается на `bit` и маскируется до `bits`. Для флага внутри байта это просто номер бита, 0 — младший |
+| `endian` | `big` (по умолчанию, как в UDS) или `little` для многобайтовых полей |
+| `type` | `unsigned` (по умолчанию), `signed` (дополнительный код на `bits`), `bcd`, `ascii`, `hex` |
+| `conversion` | формула от кодового значения `x`: числа (в том числе `0x…`), `x`, `+ - * /`, скобки. Например, `x*0.01`, `(x-400)/10` |
+| `enum` | текст для кодовых значений: ключи десятичные или `0x…`. Неизвестное значение печатается как `12 (?)`. Вместе с `conversion` не используется |
+| `unit`, `decimals`, `description` | единица, знаков после запятой, пояснение |
+
+Загрузчик строгий: при неизвестном ключе (опечатке), поле за пределами `length`, повторе имени или DID, неверной формуле команда сразу завершается ошибкой с путём до места, например `cem.json: $.dids[3].params[1].conversion: ...`. Если одно поле не помещается в фактический ответ, это сообщение по этому полю, остальные поля расшифровываются. Описание для конкретного ЭБУ перекрывает общее; один и тот же DID в двух файлах одной области — ошибка, а не молчаливая замена.
+
+В `--json` у записи `did` добавляется массив `fields`: `name`, `value` (число для числовых полей, строка для `enum`/текста), `text` (как напечатано), `raw` (кодовое значение), `unit`. У `did watch` ещё `changed_fields` — список имён изменившихся полей.
+
+### Машиночитаемый вывод `--json`
+
+`--json` (в любом месте командной строки) переводит stdout в JSON Lines: одна запись — один объект в строке. Диагностика и предупреждения остаются в stderr. Поддерживают `send`, `session`, `tester-present`, `reset`, `routine`, `did read/write/watch/decode` и `monitor`. Для остальных команд флаг отклоняется с кодом 2, чтобы не получить поток наполовину из текста.
+
+| `type` | Откуда | Поля |
+|---|---|---|
+| `result` | `send`, `session`, `reset`, `routine`, `did write`, … | `ok`, `command`, `ecu`, `tx`, `rx` или `nrc`, `rx_can_id`, `detail`, `ms` |
+| `did` | `did read`, `did watch`, `did decode` | `did`, `name`, `ok`, `value`, `raw` или `nrc`, `error`, `fields` (с `--defs`); у watch ещё `t_ms`, `changed`, `prev`, `changed_bytes`, `changed_fields` |
+| `frame` | `monitor` | `t_ms`, `can_id`, `dlc`, `data`, `hw_time_us` |
+| `bit`, `new_id` | `monitor --baseline-key bits` | `t_ms`, `can_id`, `byte`, `bit`, `from` (`null` для первого кадра), `to`, `data`, `hw_time_us` |
+| `ready`, `summary`, `baseline` | `reset --wait-ready`, `did watch`, `monitor --baseline-record` | итоговые значения |
+| `error` | любая команда при отказе | `exit` (код выхода), `message` — всегда последняя запись |
+
+С `-o` файл `did read` остаётся CSV, а в stdout идёт JSON.
+
+### Владение адаптером
+
+Одновременно адаптер держит только один `VolvoDiag`. Все команды, кроме `list-devices` и `buses`, берут lock `%TEMP%\VolvoDiag.adapter.lock` с PID владельца. Если второй запуск найдёт его занятым, он сразу завершится с кодом 3 и напишет `adapter is held by another VolvoDiag (PID N)`. После любого завершения lock освобождается сам, даже после `taskkill`.
+
+Процесс следит за родителем: если оболочку, которая его запустила, убили, он останавливает команду и через 3 с завершается сам, освобождая адаптер. `--max-runtime-ms N` (с любой командой) задаёт жёсткий бюджет времени с тем же поведением. Если запуск идёт через обёртку, которая завершается раньше дочернего процесса, наблюдение выключается через `VOLVODIAG_NO_PARENT_WATCH=1`. Путь lock-файла можно переопределить через `VOLVODIAG_LOCK_PATH`: например, отдельный lock на каждый адаптер, если их на стенде несколько.
 
 ### Диагностические коды (DTC)
 
@@ -198,12 +270,42 @@ VolvoDiag routine-scan -f p3 -e 0x10 --from 0300 --to 03FF
 |---|---|
 | `can send --can-id ... --data ...` | отправка одного кадра |
 | `can request` | кадр + чтение ответов: `--count`, `--response-timeout-ms` (суммарный), фильтры `--filter-id/--filter-range/--filter-mask` |
-| `can periodic` | периодическая отправка |
-| `can replay -o replay.csv` | воспроизведение кадров из CSV монитора |
+| `can periodic` | периодическая отправка одного или нескольких потоков, см. ниже |
+| `can replay -i replay.csv` | воспроизведение кадров из CSV монитора, см. ниже |
 | `probe --from 700 --to 7FF --reassemble` | перебор ID запросов single-frame + сбор много-кадровых ответов (`incomplete` = усечено) |
-| `monitor` | монитор шины в CSV; `--count`, `--duration-ms`, baseline-сравнение (`--baseline-compare/--baseline-record`) |
+| `monitor` | монитор шины в CSV; `--count`, `--duration-ms`, baseline-сравнение (`--baseline-compare/--baseline-record`, ключ `--baseline-key` = `id`, `full` или `bits`) |
 | `wake` | функциональный diagnostic-broadcast burst c hold-фазой; `--teardown` (сброс сети, требует `--yes`) |
 | `gateway-state` | GatewayStateAccess (31 xx 03 00) — маршрутизация шлюза на субнодовый ECU; требует `--yes`, печатает сырой ответ |
+
+### Побитное сравнение с baseline
+
+```
+VolvoDiag monitor -f p3 --bus "CAN MS" --baseline-key bits --baseline-record idle.bits --duration-ms 30000
+VolvoDiag monitor -f p3 --bus "CAN MS" --baseline-key bits --baseline-compare idle.bits
+```
+
+Запись фиксирует для каждого бита каждого ID, какие значения он принимал. При сравнении команда печатает не кадры, а события: бит принял значение, которого в baseline не было (`event=bit`, `byte`, `bit`, `from`, `to`), или появился ID, которого в baseline не было (`event=new_id`, по одному разу). Событие повторяется на каждом фронте: сигнал, который переключается, даёт событие при каждом нажатии, а бит, который держит новое значение, — одно событие. `--count` считает события. Файл `bits` несовместим с файлами `id`/`full`: при смешении команда завершится ошибкой.
+
+### `can replay` и `can periodic` — движок отправки
+
+```
+VolvoDiag can replay -f p3 --bus "CAN MS" -i rec.csv --loop --monitor run.csv
+VolvoDiag can replay -f p3 -i rec.csv --rate-scale 4 --set 0x440.b5=0x90
+VolvoDiag can periodic -f p3 --frame 0x7E:100:00BB9F --frame 0x440:20:0000000000000000 --set 0x440.b2.7=1
+VolvoDiag can periodic -f p3 --frames live_set.txt --duration-ms 60000 --monitor run.csv
+```
+
+- **Реплей** считает время каждого кадра от начала прохода, а не от предыдущего кадра, поэтому ошибка не накапливается. Таймер Windows на время команды переводится на 1 мс. Кадры, чьё время уже подошло, уходят одним `PassThruWriteMsgs`, до 16 за вызов. По умолчанию команда молчит и в конце печатает итог: `frames`, `rate_fps`, `max_late_ms`. `--print-frames` включает прежний вывод по кадру.
+- **Опции реплея:**
+  - `--rate-scale X` — скорость воспроизведения (2 — вдвое быстрее);
+  - `--as-fast-as-possible` (он же `--no-timing`) — кадры подряд, без пауз;
+  - `--loop [--loop-count N]` — повтор записи; между проходами вставляется средний шаг записи.
+- **`--set ID.bN=V` / `ID.bN.K=0|1`** (реплей и периодика, повторяемый) подменяет байт или бит во всех отправляемых кадрах с этим ID. Если такого байта в кадре нет, команда завершается ошибкой.
+- **`--monitor out.csv`** (реплей и периодика) пишет в один файл отправленные и принятые кадры: `time_ms,can_id,dlc,data,hw_time_us,dir`. Если адаптер поддерживает `LOOPBACK`, строки `tx` приходят от него с аппаратной меткой времени. Если нет, строки `tx` пишет сама утилита, и `hw_time_us` в них пустой. Первые четыре колонки совпадают с форматом `monitor`, поэтому файл можно сразу подать в `can replay`.
+- **Периодика:**
+  - потоки задаются как `--frame ID:PERIOD_MS:DATA` (повторяемый) или файлом `--frames` (по потоку в строке, `#` — комментарий); прежние `--can-id/--data/--interval-ms/--count` работают для одного потока;
+  - `--scheduler auto` (по умолчанию) раздаёт потоки по периодическим слотам адаптера (их обычно около 10, период 5..65535 мс), а остальные ведёт сама утилита; `hw` — только адаптер, `sw` — только утилита;
+  - `--duration-ms` ограничивает время работы, без него — до Ctrl+C.
 
 ### `gateway-state` — маршрутизация шлюза
 

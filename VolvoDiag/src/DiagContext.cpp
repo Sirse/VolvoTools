@@ -61,6 +61,8 @@ private:
 
 std::unique_ptr<UdsTraceWriter> gUdsTrace;
 
+} // namespace
+
 uint32_t canIdFromRawFrame(const std::vector<uint8_t>& frame)
 {
     if (frame.size() < 4) {
@@ -71,8 +73,6 @@ uint32_t canIdFromRawFrame(const std::vector<uint8_t>& frame)
         | (static_cast<uint32_t>(frame[2]) << 8)
         | static_cast<uint32_t>(frame[3]);
 }
-
-} // namespace
 
 void ensureCanIdFits(uint32_t canId, const std::string& argumentName)
 {

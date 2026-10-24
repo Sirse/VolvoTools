@@ -38,6 +38,8 @@ CommandRisk commandRisk(Command command)
     case Command::Scan:
     case Command::Monitor:
     case Command::DidRead:
+    case Command::DidWatch:
+    case Command::DidDecode:
     case Command::DidScan:
     case Command::DtcRead:
     case Command::DtcSnapshot:

@@ -38,6 +38,8 @@ enum class Command {
     DtcSnapshot,
     DtcExtended,
     DidRead,
+    DidWatch,
+    DidDecode,
     DidWrite,
     DidScan,
     ObdVin,
@@ -60,15 +62,32 @@ struct TxEchoFilter {
     std::vector<uint32_t> ids;
 };
 
-// Frame key: CAN ID only or full frame.
+// Frame key: CAN ID only, full frame, or per-bit values (reports bit events).
 enum class BaselineKey {
     Id,
     Full,
+    Bits,
 };
 
 struct ReplayFrame {
     uint64_t timeMs{0};
     uint32_t canId{0};
+    std::vector<uint8_t> data;
+};
+
+// --set ID.bN=V (whole byte) or ID.bN.K=V (one bit): patched into every transmitted
+// frame with that CAN id. mask selects the bits that are replaced.
+struct ByteOverride {
+    uint32_t canId{0};
+    size_t index{0};
+    uint8_t value{0};
+    uint8_t mask{0xFF};
+};
+
+// One stream of can periodic: ID:PERIOD_MS:DATA.
+struct PeriodicFrame {
+    uint32_t canId{0};
+    size_t periodMs{0};
     std::vector<uint8_t> data;
 };
 
@@ -117,7 +136,17 @@ struct RunOptions {
     size_t probeGapMs{0};
     bool probeReassemble{false};
     std::string probeOutputPath;
-    std::string outputMode{"raw"};
+    std::string outputMode{"payload"};
+    // can replay / can periodic transmit engine.
+    double replayRateScale{1.0};      // playback speed multiplier; 2 = twice as fast
+    bool replayLoop{false};
+    size_t replayLoopCount{0};        // with replayLoop: passes to play, 0 = until stopped
+    bool txPrintFrames{false};        // one stdout line per transmitted frame (slow)
+    std::vector<ByteOverride> byteOverrides;
+    std::string txMonitorPath;        // --monitor: TX and RX frames of this process in one CSV
+    std::vector<PeriodicFrame> periodicFrames;
+    std::string periodicScheduler{"auto"}; // auto | hw | sw
+    size_t periodicDurationMs{0};     // 0 = until stopped
     RawCanFilters rawFilters;
     TxEchoFilter txEchoFilter;
     size_t monitorCount{0};
@@ -128,6 +157,8 @@ struct RunOptions {
     std::string scanOutputPath;
     std::string dtcOutputPath;
     std::string didOutputPath;
+    bool didWatchAll{false};
+    std::vector<std::string> didDefsPaths; // --defs files/directories with DID definitions          // did watch: print every sample, not only changes
     std::string dtcClearOutputPath;
     bool allEcus{false};
     bool confirmDestructive{false}; // gate for --yes across reset/clear/write/routine
@@ -159,6 +190,8 @@ struct RunOptions {
     uint8_t resetType{0x01}; // UDS ECUReset subfunction (01 hard, 02 keyOffOn, 03 soft)
     bool resetFunctional{false}; // broadcast to functional 0x7DF instead of the ECU's id
     bool resetSuppress{false};   // set suppressPositiveResponse bit (0x80), don't wait for a reply
+    // After the reset, poll 3E 00 until the ECU answers; 0 = return right after the request.
+    size_t resetReadyTimeoutMs{0};
     uint16_t routineId{0};
     std::vector<uint8_t> routineData;
     bool routineSuppress{false};

@@ -40,6 +40,9 @@ common::BusConfiguration selectedRawCanBus(const RunOptions& options);
 // Opens the OBD-II ISO15765 channel (0x7E0/0x7E8) on the powertrain bus.
 std::unique_ptr<j2534::J2534Channel> openObdChannel(j2534::J2534& j2534, const RunOptions& options);
 
+// Reads the 4-byte big-endian CAN id that prefixes a J2534 ISO15765 message.
+uint32_t canIdFromRawFrame(const std::vector<uint8_t>& frame);
+
 // Sends a UDS request and returns the raw response frame.
 std::vector<uint8_t> processUds(const j2534::J2534Channel& channel, uint32_t canId,
                                 const std::vector<uint8_t>& requestData, size_t timeoutMs = 1000);

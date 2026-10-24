@@ -9,8 +9,12 @@ add_executable(VolvoToolsTests
     TestMain.cpp
     CommonProtocolTests.cpp
     UploadIntegrityTests.cpp
+    BitBaselineTests.cpp
     CliParserTests.cpp
+    DidDefinitionsTests.cpp
+    ProcessGuardTests.cpp
     ScriptModelTests.cpp
+    TxEngineTests.cpp
     PinSearchTests.cpp
     SecurityKeyTests.cpp
     CliSupportTests.cpp
@@ -32,6 +36,8 @@ target_compile_definitions(VolvoToolsTests PRIVATE
     # The pre-pool v1 schema snapshot, read by the golden equivalence test: the v2 schema must
     # expand to exactly the same ConfigurationInfo as this file parsed with the v1 code path.
     VOLVOTOOLS_DATA_V1_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/data_v1.yaml"
+    # The shipped DID definitions example must keep loading as the format evolves.
+    VOLVODIAG_EXAMPLE_DIDS="${CMAKE_SOURCE_DIR}/VolvoDiag/examples/dids"
 )
 
 # VolvoDiagCore pulls in Common (protocol/format helpers) and the CLI parser. Flasher is linked

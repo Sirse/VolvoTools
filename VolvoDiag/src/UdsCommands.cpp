@@ -1,6 +1,7 @@
 #include "UdsCommands.hpp"
 
 #include "DiagContext.hpp"
+#include "DidDefinitions.hpp"
 #include "ExitCodes.hpp"
 #include "IsoTpFrame.hpp"
 #include "OutputFormat.hpp"
@@ -19,9 +20,15 @@
 
 #include <easylogging++.h>
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <functional>
+#include <iomanip>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +37,11 @@
 #include <tuple>
 #include <type_traits>
 #include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace volvodiag {
 
@@ -442,6 +454,7 @@ void runSend(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& op
         const std::string command = options.repeatCount > 1
             ? "send[" + std::to_string(i + 1) + "]"
             : "send";
+        std::optional<uint32_t> rxCanId;
         runReported(command, ecuLabel, options.requestData, [&]() -> std::vector<uint8_t> {
             // Expected timeouts and NRCs have no payload to print.
             if (expect.timeout || expect.nrc) {
@@ -449,6 +462,11 @@ void runSend(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& op
                 return {};
             }
             const auto response = processUds(*channel, canId, options.requestData, options.timeoutMs);
+            // A J2534 ISO15765 message starts with the 4-byte CAN id of the frame
+            // (00 00 07 28 for 0x728). It is not UDS data: print it as rx=, not as bytes.
+            if (response.size() >= 4) {
+                rxCanId = canIdFromRawFrame(response);
+            }
             const auto payload = udsPayload(response);
             ensurePayloadPrefix(payload, options.expectedData);
             return options.outputMode == "payload" ? payload : response;
@@ -456,7 +474,7 @@ void runSend(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& op
             if (expect.timeout) return "no response (expected)";
             if (expect.nrc) return "NRC " + hexNumber(*expect.nrc, 2) + " (expected)";
             return {};
-        });
+        }, &rxCanId);
     }
 }
 
@@ -491,61 +509,452 @@ void runIdent(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& o
     }
 }
 
+namespace {
+
+// One ReadDataByIdentifier outcome. Failures are values here, not exceptions: both
+// did read and did watch must keep going past a refused DID and report it in place.
+struct DidSample {
+    uint16_t did{0};
+    std::string name;
+    bool ok{false};
+    std::vector<uint8_t> data;
+    std::string value;
+    std::vector<DecodedField> fields; // set when a definition describes this DID
+    std::string error;
+    std::optional<uint8_t> nrc;
+    int exitCode{0};
+};
+
+// --defs, or VOLVODIAG_DIDS (';'-separated) so a bench can point every call at one set.
+DidCatalog loadDidCatalog(const RunOptions& options)
+{
+    auto paths = options.didDefsPaths;
+    if (paths.empty()) {
+        char buffer[4096]{};
+        const auto length = GetEnvironmentVariableA("VOLVODIAG_DIDS", buffer, sizeof(buffer));
+        if (length > 0 && length < sizeof(buffer)) {
+            std::stringstream list(std::string(buffer, length));
+            for (std::string item; std::getline(list, item, ';');) {
+                if (!common::trim(item).empty()) {
+                    paths.push_back(common::trim(item));
+                }
+            }
+        }
+    }
+    DidCatalog catalog;
+    for (const auto& path : paths) {
+        catalog.load(path);
+    }
+    if (!paths.empty()) {
+        LOG(INFO) << "DID definitions loaded: " << catalog.size() << " from " << paths.size() << " path(s)";
+    }
+    return catalog;
+}
+
+DidSample readDidSample(const j2534::J2534Channel& channel, uint32_t canId, uint16_t did,
+                        const DidDefinition* definition)
+{
+    DidSample sample;
+    sample.did = did;
+    sample.name = definition ? definition->name : didName(did);
+    try {
+        const auto decoded = parseDidResponse(processUds(channel, canId, readDidRequest(did)));
+        if (decoded.did != did) {
+            // A late answer to the previous request would otherwise be printed under
+            // this DID's name. Report it as what it is instead of mislabelling it.
+            throw DiagError(ExitCode::ValidationError,
+                "response DID mismatch: requested " + hexNumber(did, 4)
+                + ", got " + hexNumber(decoded.did, 4) + " [" + formatBytes(decoded.data) + "]");
+        }
+        sample.ok = true;
+        sample.data = decoded.data;
+        if (definition && !definition->params.empty()) {
+            sample.fields = decodeDid(*definition, decoded.data);
+            sample.value = formatFields(sample.fields);
+        } else {
+            sample.value = decodeDidValue(decoded.did, decoded.data);
+        }
+    }
+    catch (const std::exception& ex) {
+        sample.error = ex.what();
+        sample.exitCode = classifyExitCode(ex);
+        if (const auto* nrc = dynamic_cast<const common::UDSError*>(&ex)) {
+            sample.nrc = static_cast<uint8_t>(nrc->getErrorCode());
+        }
+    }
+    return sample;
+}
+
+// The same sample twice is "no change" for did watch. Errors compare by NRC (or by the
+// failure class) rather than message text, so a timeout is not a change from a timeout.
+std::string sampleState(const DidSample& sample)
+{
+    if (sample.ok) {
+        return "ok:" + formatBytes(sample.data);
+    }
+    if (sample.nrc) {
+        return "nrc:" + hexNumber(*sample.nrc, 2);
+    }
+    return "err:" + std::to_string(sample.exitCode);
+}
+
+std::string sampleOutcome(const DidSample& sample)
+{
+    if (sample.ok) {
+        return formatBytes(sample.data);
+    }
+    return sample.nrc ? "NRC " + hexNumber(*sample.nrc, 2) : sample.error;
+}
+
+// [{"name":"CoolantTemp","value":85,"text":"85","raw":125,"unit":"°C"}, ...]
+// value is a number for numeric fields and a string for enums/text; raw is the coded value.
+std::string fieldsJson(const std::vector<DecodedField>& fields)
+{
+    std::string text = "[";
+    for (const auto& field : fields) {
+        if (text.size() > 1) {
+            text += ',';
+        }
+        JsonLine item;
+        item.str("name", field.name).boolean("ok", field.ok);
+        if (!field.ok) {
+            item.str("error", field.error);
+        } else {
+            if (field.number && field.value == field.rawText && field.rawUnsigned) {
+                // No conversion: the value is the coded integer, sent exactly (a double
+                // would round anything past 2^53).
+                item.uinteger("value", *field.rawUnsigned);
+            } else if (field.number && field.value == field.rawText && field.raw) {
+                item.integer("value", *field.raw);
+            } else if (field.number) {
+                item.num("value", *field.number);
+            } else {
+                item.str("value", field.value);
+            }
+            item.str("text", field.value);
+            if (field.rawUnsigned) {
+                item.uinteger("raw", *field.rawUnsigned);
+            } else if (field.raw) {
+                item.integer("raw", *field.raw);
+            } else {
+                item.str("raw", field.rawText);
+            }
+            if (!field.unit.empty()) {
+                item.str("unit", field.unit);
+            }
+        }
+        text += item.text();
+    }
+    return text + "]";
+}
+
+// Names of the fields whose display value differs between two decoded samples.
+std::vector<std::string> changedFields(const DidSample& before, const DidSample& after)
+{
+    std::vector<std::string> names;
+    if (before.fields.size() != after.fields.size()) {
+        return names;
+    }
+    for (size_t i = 0; i < after.fields.size(); ++i) {
+        const auto& a = before.fields[i];
+        const auto& b = after.fields[i];
+        if (a.ok != b.ok || a.value != b.value || a.error != b.error) {
+            names.push_back(b.name);
+        }
+    }
+    return names;
+}
+
+JsonLine sampleJson(const DidSample& sample)
+{
+    JsonLine json;
+    json.str("type", "did").str("did", hexNumber(sample.did, 4)).str("name", sample.name)
+        .boolean("ok", sample.ok);
+    if (sample.ok) {
+        json.str("value", sample.value).str("raw", formatBytes(sample.data));
+        if (!sample.fields.empty()) {
+            json.raw("fields", fieldsJson(sample.fields));
+        }
+    } else {
+        if (sample.nrc) {
+            json.str("nrc", hexNumber(*sample.nrc, 2));
+        }
+        json.str("error", sample.error);
+    }
+    return json;
+}
+
+// Byte positions that differ between two samples of one DID; a length change marks
+// every byte past the shorter one.
+std::vector<size_t> changedBytes(const std::vector<uint8_t>& before, const std::vector<uint8_t>& after)
+{
+    std::vector<size_t> changed;
+    for (size_t i = 0; i < std::max(before.size(), after.size()); ++i) {
+        if (i >= before.size() || i >= after.size() || before[i] != after[i]) {
+            changed.push_back(i);
+        }
+    }
+    return changed;
+}
+
+struct UdsSession {
+    std::unique_ptr<j2534::J2534> j2534;
+    std::unique_ptr<j2534::J2534Channel> channel;
+    uint32_t canId{0};
+};
+
+UdsSession openDidSession(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options,
+                          const char* label)
+{
+    ensureUdsPlatform(options.carPlatform);
+    const auto device = selectSingleDevice(devices, options.deviceName);
+    LOG(INFO) << "VolvoDiag " << label << " device=" << device.deviceName
+              << " platform=" << options.platformName
+              << " ecu=0x" << std::hex << static_cast<unsigned>(options.ecuId);
+    UdsSession session;
+    session.j2534 = openDevice(device);
+    if (options.preludeWake) {
+        sendWakeBurst(*session.j2534, options);
+    }
+    common::J2534ChannelProvider provider{*session.j2534, options.carPlatform, options.baudrateOverride};
+    session.channel = provider.getChannelForEcu(options.ecuId);
+    session.canId = ecuCanId(options.carPlatform, options.ecuId);
+    applyUdsPrelude(*session.j2534, *session.channel, options, session.canId);
+    return session;
+}
+
+} // namespace
+
 void runDidRead(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
 {
     DiagOutput output{options.didOutputPath, "DID output"};
+    const auto catalog = loadDidCatalog(options);
+    auto session = openDidSession(devices, options, "did");
 
-    ensureUdsPlatform(options.carPlatform);
-    const auto device = selectSingleDevice(devices, options.deviceName);
-    LOG(INFO) << "VolvoDiag did device=" << device.deviceName
-              << " platform=" << options.platformName
-              << " ecu=0x" << std::hex << static_cast<unsigned>(options.ecuId);
-    auto j2534 = openDevice(device);
-    if (options.preludeWake) {
-        sendWakeBurst(*j2534, options);
-    }
-    common::J2534ChannelProvider provider{*j2534, options.carPlatform, options.baudrateOverride};
-    auto channel = provider.getChannelForEcu(options.ecuId);
-    const auto canId = ecuCanId(options.carPlatform, options.ecuId);
-    applyUdsPrelude(*j2534, *channel, options, canId);
-
+    // With --json stdout carries JSON records, so the CSV goes to the -o file only.
+    const auto writeCsv = [&](const std::function<void(std::ostream&)>& fn) {
+        if (jsonOutput()) {
+            output.fileOnly(fn);
+        } else {
+            output.each(fn);
+        }
+    };
     if (!options.didOutputPath.empty()) {
-        output.line("did,name,value,raw");
+        writeCsv([](std::ostream& os) { os << "did,name,value,raw" << std::endl; });
     }
+    // Each DID is read and reported on its own so one refusal does not hide the rest,
+    // but the command still fails at the end: a caller must be able to tell "all read"
+    // from "some refused" by exit code, without parsing the text.
+    size_t failed = 0;
+    std::optional<DidSample> firstFailure;
     for (const auto did : options.didIds) {
         if (stopRequested.load()) {
             return;
         }
-        const auto request = readDidRequest(did);
-        try {
-            const auto response = processUds(*channel, canId, request);
-            const auto decoded = parseDidResponse(response);
-            const auto name = didName(decoded.did);
-            const auto value = decodeDidValue(decoded.did, decoded.data);
-            const auto raw = formatBytes(decoded.data);
-            if (options.didOutputPath.empty()) {
-                std::cout << name << " (" << hexNumber(decoded.did, 4) << "): "
-                          << value << "    [" << raw << "]" << std::endl;
-            } else {
-                output.each([&](std::ostream& os) {
-                    os << hexNumber(decoded.did, 4) << ","
-                       << csvEscape(name) << ","
-                       << csvEscape(value) << ","
-                       << csvEscape(raw) << std::endl;
-                });
+        const auto sample = readDidSample(*session.channel, session.canId, did, catalog.find(options.ecuId, did));
+        if (!sample.ok) {
+            ++failed;
+            if (!firstFailure) {
+                firstFailure = sample;
             }
         }
-        catch (const std::exception& ex) {
-            const auto name = didName(did);
-            if (options.didOutputPath.empty()) {
-                std::cout << name << " (" << hexNumber(did, 4) << "): " << ex.what() << std::endl;
-            } else {
-                output.each([&](std::ostream& os) {
-                    os << hexNumber(did, 4) << "," << csvEscape(name)
-                       << ",error," << csvEscape(ex.what()) << std::endl;
-                });
-            }
+        if (jsonOutput()) {
+            sampleJson(sample).print();
+        } else if (options.didOutputPath.empty()) {
+            std::cout << sample.name << " (" << hexNumber(did, 4) << "): "
+                      << (sample.ok ? sample.value + "    [" + formatBytes(sample.data) + "]" : sample.error)
+                      << std::endl;
         }
+        if (!options.didOutputPath.empty()) {
+            writeCsv([&](std::ostream& os) {
+                os << hexNumber(did, 4) << "," << csvEscape(sample.name) << ",";
+                if (sample.ok) {
+                    os << csvEscape(sample.value) << "," << csvEscape(formatBytes(sample.data));
+                } else {
+                    os << "error," << csvEscape(sample.error);
+                }
+                os << std::endl;
+            });
+        }
+    }
+    if (failed > 0) {
+        throw DiagError(static_cast<ExitCode>(firstFailure->exitCode),
+            std::to_string(failed) + " of " + std::to_string(options.didIds.size())
+            + " DID reads failed; first " + hexNumber(firstFailure->did, 4) + ": " + firstFailure->error);
+    }
+}
+
+void runDidDecode(const RunOptions& options)
+{
+    const auto catalog = loadDidCatalog(options);
+    if (options.didIds.empty()) {
+        if (options.didDefsPaths.empty() && catalog.size() == 0) {
+            throw DiagError(ExitCode::UsageError, "Nothing to check: pass --defs (or set VOLVODIAG_DIDS)");
+        }
+        if (jsonOutput()) {
+            JsonLine().str("type", "defs").boolean("ok", true)
+                .integer("dids", static_cast<int64_t>(catalog.size())).print();
+        } else {
+            std::cout << "DID definitions OK: " << catalog.size() << " DID(s)" << std::endl;
+        }
+        return;
+    }
+    const auto did = options.didIds.front();
+    const auto* definition = catalog.find(options.ecuId, did);
+    if (!definition) {
+        throw DiagError(ExitCode::ValidationError,
+            "No definition for DID " + hexNumber(did, 4) + " (ECU " + hexNumber(options.ecuId, 2) + ")");
+    }
+    // Accept a whole positive response too, since that is what logs and traces show.
+    auto data = options.requestData;
+    if (data.size() >= 3 && data[0] == 0x62 && data[1] == static_cast<uint8_t>(did >> 8)
+        && data[2] == static_cast<uint8_t>(did)) {
+        data.erase(data.begin(), data.begin() + 3);
+    }
+    DidSample sample;
+    sample.did = did;
+    sample.name = definition->name;
+    sample.ok = true;
+    sample.data = data;
+    sample.fields = decodeDid(*definition, data);
+    sample.value = formatFields(sample.fields);
+    if (jsonOutput()) {
+        sampleJson(sample).print();
+    } else {
+        std::cout << sample.name << " (" << hexNumber(did, 4) << "): " << sample.value
+                  << "    [" << formatBytes(data) << "]" << std::endl;
+    }
+    if (definition->length && data.size() != *definition->length) {
+        std::cerr << "Warning: definition expects " << *definition->length << " byte(s), got "
+                  << data.size() << std::endl;
+    }
+    const bool allOk = std::all_of(sample.fields.cbegin(), sample.fields.cend(),
+                                   [](const DecodedField& field) { return field.ok; });
+    if (!allOk) {
+        throw DiagError(ExitCode::ValidationError, "Some fields could not be decoded");
+    }
+}
+
+void runDidWatch(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& options)
+{
+    const auto catalog = loadDidCatalog(options);
+    auto session = openDidSession(devices, options, "did-watch");
+
+    // Samples are taken on an absolute grid (cycle N starts at N * interval), so a slow
+    // read shifts one sample, not every later one. The reads themselves keep a
+    // non-default session alive as long as the interval stays under S3 (5 s).
+    const auto interval = std::chrono::milliseconds(options.intervalMs);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = options.monitorDurationMs > 0
+        ? start + std::chrono::milliseconds(options.monitorDurationMs)
+        : std::chrono::steady_clock::time_point::max();
+    std::map<uint16_t, DidSample> last;
+    size_t cycles = 0;     // grid slot of the next cycle
+    size_t completed = 0;  // cycles actually sampled
+    size_t changes = 0;
+    if (!jsonOutput()) {
+        std::cout << "Watching " << options.didIds.size() << " DID(s) every " << options.intervalMs
+                  << " ms" << (options.didWatchAll ? "" : ", printing changes only")
+                  << " (Ctrl-C to stop)" << std::endl;
+    }
+    while (!stopRequested.load() && std::chrono::steady_clock::now() < deadline) {
+        const auto cycleStart = start + interval * static_cast<int64_t>(cycles);
+        ++cycles;
+        ++completed;
+        for (const auto did : options.didIds) {
+            if (stopRequested.load()) {
+                break;
+            }
+            auto sample = readDidSample(*session.channel, session.canId, did, catalog.find(options.ecuId, did));
+            const auto tMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            const auto previous = last.find(did);
+            const bool first = previous == last.end();
+            const bool changed = first || sampleState(previous->second) != sampleState(sample);
+            if (changed && !first) {
+                ++changes;
+            }
+            if (changed || options.didWatchAll) {
+                const auto bytes = (!first && previous->second.ok && sample.ok)
+                    ? changedBytes(previous->second.data, sample.data)
+                    : std::vector<size_t>{};
+                if (jsonOutput()) {
+                    auto json = sampleJson(sample);
+                    json.num("t_ms", tMs).boolean("changed", changed && !first);
+                    if (!first) {
+                        json.str("prev", sampleOutcome(previous->second));
+                    }
+                    std::string list;
+                    for (const auto index : bytes) {
+                        list += (list.empty() ? "" : " ") + std::to_string(index);
+                    }
+                    if (!bytes.empty()) {
+                        json.str("changed_bytes", list);
+                    }
+                    if (!first && changed) {
+                        std::string names = "[";
+                        for (const auto& name : changedFields(previous->second, sample)) {
+                            names += (names.size() > 1 ? "," : "") + jsonQuote(name);
+                        }
+                        json.raw("changed_fields", names + "]");
+                    }
+                    json.print();
+                } else {
+                    std::cout << std::fixed << std::setprecision(0) << std::setw(8) << tMs << " ms  "
+                              << hexNumber(did, 4) << " " << sample.name << ": ";
+                    if (first) {
+                        std::cout << (sample.ok ? sample.value + "  [" + formatBytes(sample.data) + "]"
+                                                : sampleOutcome(sample));
+                    } else if (!changed) {
+                        std::cout << "= [" << sampleOutcome(sample) << "]";
+                    } else {
+                        std::cout << "[" << sampleOutcome(previous->second) << "] -> ["
+                                  << sampleOutcome(sample) << "]";
+                        const auto fieldNames = changedFields(previous->second, sample);
+                        if (!fieldNames.empty()) {
+                            // With a definition, name what changed instead of dumping all fields.
+                            for (const auto& name : fieldNames) {
+                                const auto find = [&](const DidSample& s) {
+                                    return std::find_if(s.fields.cbegin(), s.fields.cend(),
+                                        [&](const DecodedField& f) { return f.name == name; });
+                                };
+                                const auto before = find(previous->second);
+                                const auto after = find(sample);
+                                std::cout << "  " << name << ": " << (before->ok ? before->value : "<error>")
+                                          << " -> " << (after->ok ? after->value : "<" + after->error + ">");
+                                if (after->ok && !after->unit.empty()) {
+                                    std::cout << ' ' << after->unit;
+                                }
+                            }
+                        } else if (sample.ok) {
+                            std::cout << "  " << sample.value;
+                        }
+                        if (!bytes.empty() && fieldNames.empty()) {
+                            std::cout << "  bytes:";
+                            for (const auto index : bytes) {
+                                std::cout << " " << index;
+                            }
+                        }
+                    }
+                    std::cout << std::endl;
+                }
+            }
+            last[did] = std::move(sample);
+        }
+        const auto next = std::min(deadline, cycleStart + interval);
+        const auto now = std::chrono::steady_clock::now();
+        if (next > now) {
+            common::waitForStopOrTimeout(std::chrono::duration_cast<std::chrono::milliseconds>(next - now));
+        } else {
+            // The reads took longer than the interval: skip the missed grid slots rather
+            // than firing them back to back.
+            cycles = static_cast<size_t>((now - start) / interval) + 1;
+        }
+    }
+    if (jsonOutput()) {
+        JsonLine().str("type", "summary").integer("cycles", static_cast<int64_t>(completed))
+            .integer("changes", static_cast<int64_t>(changes)).print();
+    } else {
+        std::cout << "Stopped after " << completed << " cycle(s), " << changes << " change(s)" << std::endl;
     }
 }
 
@@ -1109,9 +1518,58 @@ void runReset(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& o
         }
     };
 
+    // Replaces a fixed `sleep 2` after 11 01: sample 3E 00 until the addressed ECU is
+    // back, so the next command starts exactly when the ECU can serve it. Silence and
+    // NRCs both mean "still booting"; only the deadline turns them into a failure.
+    // The probe reuses the channel the reset went out on: a second ISO15765 channel on the
+    // same bus is refused by most adapters.
+    const auto waitReady = [&](const j2534::J2534Channel& channel) {
+        if (options.resetReadyTimeoutMs == 0) {
+            return;
+        }
+        const auto canId = ecuCanId(options.carPlatform, options.ecuId);
+        const std::vector<uint8_t> probe{byte(common::uds::ServiceId::TesterPresent), 0x00};
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + std::chrono::milliseconds(options.resetReadyTimeoutMs);
+        size_t attempts = 0;
+        while (!stopRequested.load()) {
+            ++attempts;
+            try {
+                channel.clearRx();
+                const auto payload = udsPayload(processUds(channel, canId, probe, 100));
+                if (!payload.empty() && payload[0] != 0x7F) {
+                    const auto readyMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count();
+                    if (jsonOutput()) {
+                        JsonLine().str("type", "ready").str("ecu", ecuLabel).num("ms", readyMs)
+                            .integer("probes", static_cast<int64_t>(attempts)).print();
+                    } else {
+                        std::cout << "ready: ecu=" << ecuLabel << " after " << std::fixed
+                                  << std::setprecision(1) << readyMs << " ms (" << attempts
+                                  << " probes)" << std::endl;
+                    }
+                    return;
+                }
+            }
+            catch (const common::UDSRequestTxError&) {
+                throw;
+            }
+            catch (const std::exception&) {
+                // Still rebooting: no answer or a refusal.
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw DiagError(ExitCode::TransportTimeout,
+                    "ECU " + ecuLabel + " not ready " + std::to_string(options.resetReadyTimeoutMs)
+                    + " ms after reset (" + std::to_string(attempts) + " TesterPresent probes)");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    };
+
     if (!options.resetFunctional) {
         auto channel = provider.getChannelForEcu(options.ecuId);
         sendReset(*channel, ecuCanId(options.carPlatform, options.ecuId), "addressed");
+        waitReady(*channel);
         return;
     }
 
@@ -1130,6 +1588,18 @@ void runReset(const std::vector<j2534::DeviceInfo>& devices, const RunOptions& o
     for (auto& [bus, channel] : channels) {
         sendReset(*channel, common::obd::FunctionalRequestCanId,
                   "functional 0x7DF on " + bus.name);
+    }
+    // After a broadcast, readiness is judged on the ECU selected with --ecu, over the
+    // functional channel of its bus (opened with that ECU's response filter).
+    if (options.resetReadyTimeoutMs != 0) {
+        const auto ecuBus = std::get<0>(common::getEcuInfoByEcuId(options.carPlatform, options.ecuId));
+        const auto it = std::find_if(channels.cbegin(), channels.cend(),
+            [&](const auto& entry) { return entry.first.name == ecuBus.name; });
+        if (it == channels.cend()) {
+            throw DiagError(ExitCode::UsageError,
+                "--wait-ready: ECU " + ecuLabel + " is on bus \"" + ecuBus.name + "\", which this reset did not cover");
+        }
+        waitReady(*it->second);
     }
 }
 

@@ -24,19 +24,49 @@ struct ResultLine {
     std::vector<uint8_t> request;   // tx bytes to show (may be empty)
     std::vector<uint8_t> response;  // rx bytes to show on success (may be empty)
     std::optional<uint8_t> nrc;     // set when the ECU returned a negative response
+    std::optional<uint32_t> rxCanId; // CAN id the response arrived on, when known
     std::string detail;             // freeform note ("suppressed", counter, error text)
     double durationMs{0.0};
     bool ok{true};
 };
 
-// Prints a compact OK/FAIL result line.
+// Prints a compact OK/FAIL result line, or one JSON object when --json is active.
 void printResultLine(const ResultLine& line);
+
+// --json: every record goes to stdout as one JSON object per line (JSON Lines), so a
+// caller parses fields instead of grepping "[..]" out of prose. Set once from main.
+void setJsonOutput(bool enabled);
+bool jsonOutput();
+
+// Builds one flat JSON object; keys keep insertion order.
+class JsonLine {
+public:
+    JsonLine& str(const std::string& key, const std::string& value);
+    JsonLine& num(const std::string& key, double value);
+    JsonLine& integer(const std::string& key, int64_t value);
+    JsonLine& uinteger(const std::string& key, uint64_t value);
+    JsonLine& boolean(const std::string& key, bool value);
+    JsonLine& null(const std::string& key);
+    // Inserts already-serialized JSON (an array or object) as the value.
+    JsonLine& raw(const std::string& key, const std::string& json);
+    std::string text() const { return "{" + _body + "}"; }
+    // Writes the object and a newline to std::cout.
+    void print() const;
+
+private:
+    void key(const std::string& name);
+    std::string _body;
+};
+
+// Quotes and escapes a string for JSON.
+std::string jsonQuote(const std::string& value);
 
 // Runs and times an action, prints its result, then rethrows failures.
 void runReported(const std::string& command, const std::string& ecuLabel,
                  const std::vector<uint8_t>& request,
                  const std::function<std::vector<uint8_t>()>& action,
-                 const std::function<std::string(const std::vector<uint8_t>&)>& describe = {});
+                 const std::function<std::string(const std::vector<uint8_t>&)>& describe = {},
+                 const std::optional<uint32_t>* rxCanId = nullptr);
 
 // Prints space-separated hex bytes followed by a newline to std::cout.
 void printHexBytes(const std::vector<uint8_t>& data);
