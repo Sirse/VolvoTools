@@ -255,7 +255,8 @@ namespace flasher {
                     continue;
                 }
                 if (!common::UDSProtocolCommonSteps::checkProgrammingDependencies(
-                        channel, _canId, chunk.writeOffset, static_cast<uint32_t>(chunk.data.size()))) {
+                        channel, _canId, chunk.writeOffset, static_cast<uint32_t>(chunk.data.size()),
+                        static_cast<uint16_t>(chunk.crc & 0xFFFF))) {
                     setFailed("Programming dependencies check failed");
                     return;
                 }

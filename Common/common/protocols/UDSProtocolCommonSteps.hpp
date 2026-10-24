@@ -14,6 +14,25 @@
 
 namespace common {
 
+	// Routine record of a positive 71 01 FF 01 response, i.e. the bytes after the RID.
+	// Observed shapes, all ending in the CRC when they carry one:
+	//   00 00 <crc16>  CVM application, DIM PBL (status16 + CRC)
+	//   10 <crc16>     Denso P3 ECM SBL (prefix byte + CRC; upstream 807113d)
+	//   00             bookkeeping-only SBLs and the generic Vector FBL (bare status, 00 = OK)
+	enum class ProgrammingDependenciesResult {
+		CrcMatch,     // the ECU's CRC equals the expected one
+		CrcMismatch,  // the ECU's CRC differs: the range does not hold what was written
+		StatusOk,     // bare status 00: completed, nothing to compare
+		StatusFault,  // bare non-zero status: the ECU reports a fault
+		Unrecognized, // no record or an unknown shape: cannot judge
+	};
+	struct ProgrammingDependenciesCheck {
+		ProgrammingDependenciesResult result{ ProgrammingDependenciesResult::Unrecognized };
+		uint16_t ecuCrc{ 0 };
+	};
+	ProgrammingDependenciesCheck interpretProgrammingDependencies(const std::vector<uint8_t>& record,
+	                                                              uint16_t expectedCrc);
+
 	class UDSProtocolCommonSteps {
 	public:
 		// These three used to be called fallAsleep / broadcastProgrammingMode / wakeUp. The old
@@ -77,12 +96,14 @@ namespace common {
         static bool eraseFlash(const j2534::J2534Channel& channel, uint32_t canId, const VBF& data);
         static bool eraseChunk(const j2534::J2534Channel& channel, uint32_t canId, const VBFChunk& chunk);
         static bool startRoutine(const j2534::J2534Channel& channel, uint32_t canId, uint32_t addr);
-        // Routine 31 01 FF 01: asks the ECU whether the software it now holds is self-consistent.
-        // Returns false only when the ECU ran the routine and reported a fault. An ECU that does
-        // not implement it answers with an NRC, which counts as success - this is an extra
-        // verification step and not every ECU supports it.
+        // Routine 31 01 FF 01 <addr32> <len32> (SDA: CheckProgrammingDependencies). The ECU
+        // computes CRC16-CCITT-FALSE over the range - the same CRC as a VBF block - and returns
+        // it as the last two bytes of the record; see interpretProgrammingDependencies().
+        // Returns false only when the ECU proves the written range wrong: a CRC that differs
+        // from expectedCrc, or a non-zero bare status. An NRC (routine not implemented) or a
+        // record of unknown shape counts as "not verified", not as a failure.
         static bool checkProgrammingDependencies(const j2534::J2534Channel& channel, uint32_t canId,
-                                                 uint32_t startAddr, uint32_t length);
+                                                 uint32_t startAddr, uint32_t length, uint16_t expectedCrc);
         static bool checkValidApplication(const j2534::J2534Channel& channel, uint32_t canId);
 	};
 

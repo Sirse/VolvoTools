@@ -11,8 +11,7 @@ namespace common {
 
 // The route to a gateway sub-node target: the tester endpoint and the sub-node address
 // that goes into the GatewayStateAccess option record as a big-endian uint16
-// (31 01 03 00 <target_hi> <target_lo> - the layout is confirmed against the FSM binary, see
-// docs/adr/0001-capability-common-step-oneshot.md).
+// (31 01 03 00 <target_hi> <target_lo> - the layout is confirmed against the FSM binary).
 struct GatewayRoute {
     GatewayEndpoint endpoint;
     // 16-bit target selector of the GatewayStateAccess option record. FLR is 0x00E0
@@ -28,8 +27,7 @@ enum class RoutineSubFunction {
     RequestResults,
 };
 
-// RID of the SDA GatewayStateAccess routine, confirmed against ProtocolHandlerSWDL15765
-// (see docs/adr/0001-capability-common-step-oneshot.md).
+// RID of the SDA GatewayStateAccess routine, confirmed against ProtocolHandlerSWDL15765.
 constexpr uint16_t kGsaRoutineId = 0x0300;
 
 // Resolves the gateway route for a target ECU. Returns true only for ECUs marked as

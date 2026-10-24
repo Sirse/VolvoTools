@@ -724,18 +724,42 @@ namespace common {
         return true;
     }
 
+    ProgrammingDependenciesCheck interpretProgrammingDependencies(const std::vector<uint8_t>& record,
+                                                                  uint16_t expectedCrc)
+    {
+        ProgrammingDependenciesCheck check;
+        if (record.size() == 1) {
+            check.result = record[0] == 0x00 ? ProgrammingDependenciesResult::StatusOk
+                                             : ProgrammingDependenciesResult::StatusFault;
+            return check;
+        }
+        // 3 bytes (prefix + CRC) or 4 bytes (status16 + CRC): the CRC is the tail. Other
+        // lengths are not a shape seen on any ECU yet, so they are not guessed at.
+        if (record.size() == 3 || record.size() == 4) {
+            check.ecuCrc = static_cast<uint16_t>((record[record.size() - 2] << 8) | record.back());
+            check.result = check.ecuCrc == expectedCrc ? ProgrammingDependenciesResult::CrcMatch
+                                                       : ProgrammingDependenciesResult::CrcMismatch;
+        }
+        return check;
+    }
+
     bool UDSProtocolCommonSteps::checkProgrammingDependencies(const j2534::J2534Channel& channel, uint32_t canId,
-                                                              uint32_t startAddr, uint32_t length)
+                                                              uint32_t startAddr, uint32_t length, uint16_t expectedCrc)
     {
         LOG(INFO) << "checkProgrammingDependencies enter, addr=0x" << std::hex << startAddr
-                  << " length=0x" << length;
+                  << " length=0x" << length << " expected_crc=0x" << expectedCrc;
         const auto addr = toVector(startAddr);
         const auto size = toVector(length);
         UDSRequest request{ canId, { 0x31, 0x01, 0xff, 0x01,
                                      addr[0], addr[1], addr[2], addr[3],
                                      size[0], size[1], size[2], size[3] } };
+        std::vector<uint8_t> record;
         try {
-            (void)request.process(channel, { 0x01, 0xff, 0x01, 0x00 }, 1, 60000);
+            // Match only 71 01 FF 01 and take the routine record that follows. Until 2026-10
+            // this expected a fixed 01 FF 01 00 status - a guess copied from FF00 erase - which
+            // rejected every ECU that answers with a CRC (all of them on the bench) and failed
+            // the flash after a complete write.
+            record = request.process(channel, { 0x01, 0xff, 0x01 }, 1, 60000);
         }
         catch (const UDSError& ex) {
             // The ECU rejected the request outright, so it just doesn't implement the routine.
@@ -745,11 +769,32 @@ namespace common {
             return true;
         }
         catch (const std::exception& ex) {
-            LOG(ERROR) << "checkProgrammingDependencies reported a fault: " << ex.what();
+            LOG(ERROR) << "checkProgrammingDependencies got no usable answer: " << ex.what();
             return false;
         }
-        LOG(INFO) << "checkProgrammingDependencies completed";
-        return true;
+        const auto check = interpretProgrammingDependencies(record, expectedCrc);
+        switch (check.result) {
+        case ProgrammingDependenciesResult::CrcMatch:
+            LOG(INFO) << "checkProgrammingDependencies CRC match 0x" << std::hex << check.ecuCrc
+                      << " record=" << toHexString(record);
+            return true;
+        case ProgrammingDependenciesResult::CrcMismatch:
+            LOG(ERROR) << "checkProgrammingDependencies CRC mismatch: ECU=0x" << std::hex << check.ecuCrc
+                       << " expected=0x" << expectedCrc << " addr=0x" << startAddr
+                       << " record=" << toHexString(record);
+            return false;
+        case ProgrammingDependenciesResult::StatusOk:
+            LOG(INFO) << "checkProgrammingDependencies completed (status only, no CRC to compare)";
+            return true;
+        case ProgrammingDependenciesResult::StatusFault:
+            LOG(ERROR) << "checkProgrammingDependencies reported a fault, status=" << toHexString(record);
+            return false;
+        case ProgrammingDependenciesResult::Unrecognized:
+        default:
+            LOG(WARNING) << "checkProgrammingDependencies record of unknown shape, not verified: "
+                         << toHexString(record);
+            return true;
+        }
     }
 
     bool UDSProtocolCommonSteps::checkValidApplication(const j2534::J2534Channel& channel, uint32_t canId)

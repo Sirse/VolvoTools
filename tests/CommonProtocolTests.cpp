@@ -4,6 +4,7 @@
 #include <common/Gateway.hpp>
 #include <common/protocols/UDSDid.hpp>
 #include <common/protocols/UDSDtc.hpp>
+#include <common/protocols/UDSProtocolCommonSteps.hpp>
 
 #include <gtest/gtest.h>
 
@@ -723,3 +724,46 @@ TEST(SecurityPin, RoundTripsThroughUint64)
     EXPECT_EQ(common::getPinArray(common::securityPinToUint64(pin)), pin);
 }
 
+
+// ---- 31 01 FF 01 (CheckProgrammingDependencies) ---------------------------------
+
+TEST(ProgrammingDependencies, EcuCrcIsCcittFalseLikeVbfBlocks)
+{
+    // FF01 is compared against the VBF block CRC, so both must be CRC-16/CCITT-FALSE.
+    const std::string check = "123456789";
+    EXPECT_EQ(common::crc16(reinterpret_cast<const uint8_t*>(check.data()), check.size()), 0x29B1);
+}
+
+TEST(ProgrammingDependencies, ReadsTheCrcAtTheTailOfEveryObservedShape)
+{
+    using common::ProgrammingDependenciesResult;
+    using common::interpretProgrammingDependencies;
+    // CVM application on the bench: 71 01 FF 01 00 00 51 21 (status16 + CRC).
+    auto cvm = interpretProgrammingDependencies({0x00, 0x00, 0x51, 0x21}, 0x5121);
+    EXPECT_EQ(cvm.result, ProgrammingDependenciesResult::CrcMatch);
+    EXPECT_EQ(cvm.ecuCrc, 0x5121);
+    // Denso P3 ECM SBL (upstream 807113d): 71 01 FF 01 10 <crc16>.
+    EXPECT_EQ(interpretProgrammingDependencies({0x10, 0xC0, 0x1D}, 0xC01D).result,
+              ProgrammingDependenciesResult::CrcMatch);
+    // Same shapes, wrong content: the write did not land.
+    auto bad = interpretProgrammingDependencies({0x00, 0x00, 0x51, 0x22}, 0x5121);
+    EXPECT_EQ(bad.result, ProgrammingDependenciesResult::CrcMismatch);
+    EXPECT_EQ(bad.ecuCrc, 0x5122);
+    EXPECT_EQ(interpretProgrammingDependencies({0x10, 0x00, 0x00}, 0xC01D).result,
+              ProgrammingDependenciesResult::CrcMismatch);
+}
+
+TEST(ProgrammingDependencies, BareStatusAndUnknownShapes)
+{
+    using common::ProgrammingDependenciesResult;
+    using common::interpretProgrammingDependencies;
+    // Bookkeeping-only SBLs / generic FBL: 71 01 FF 01 00.
+    EXPECT_EQ(interpretProgrammingDependencies({0x00}, 0x1234).result, ProgrammingDependenciesResult::StatusOk);
+    EXPECT_EQ(interpretProgrammingDependencies({0x01}, 0x1234).result, ProgrammingDependenciesResult::StatusFault);
+    // Nothing or a shape never seen: cannot judge, must not be read as a CRC.
+    EXPECT_EQ(interpretProgrammingDependencies({}, 0x1234).result, ProgrammingDependenciesResult::Unrecognized);
+    EXPECT_EQ(interpretProgrammingDependencies({0x12, 0x34}, 0x1234).result,
+              ProgrammingDependenciesResult::Unrecognized);
+    EXPECT_EQ(interpretProgrammingDependencies({0x00, 0x00, 0x00, 0x12, 0x34}, 0x1234).result,
+              ProgrammingDependenciesResult::Unrecognized);
+}
